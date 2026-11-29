@@ -62,13 +62,13 @@ func cmdWhy(args []string) error {
 
 	versions := g.SortedVersions(target)
 	if len(versions) == 0 && !g.Roots[target] {
-		fmt.Printf("%s %s is not in the lockfile (not installed)\n", ui.Warn(), target)
+		fmt.Printf("%s %s is not in the lockfile (not installed)\n", ui.Warn(), printable(target))
 		return nil
 	}
 	if len(versions) > 0 {
-		fmt.Printf("%s %s @ %s\n", ui.OK(), target, strings.Join(versions, ", "))
+		fmt.Printf("%s %s @ %s\n", ui.OK(), printable(target), printable(strings.Join(versions, ", ")))
 	} else {
-		fmt.Printf("%s %s\n", ui.OK(), target)
+		fmt.Printf("%s %s\n", ui.OK(), printable(target))
 	}
 	if g.Roots[target] {
 		fmt.Printf("  %s direct dependency of this project\n", ui.Dim("•"))
@@ -97,7 +97,7 @@ func cmdWhy(args []string) error {
 	}
 	fmt.Printf("  pulled in by:\n")
 	for _, p := range shown {
-		fmt.Println("    " + strings.Join(p, " › "))
+		fmt.Println("    " + printable(strings.Join(p, " › ")))
 	}
 	if maxPaths > 0 && len(shown) >= maxPaths {
 		fmt.Printf("  %s\n", ui.Dim(fmt.Sprintf("(showing first %d paths — run with --all for every path)", maxPaths)))

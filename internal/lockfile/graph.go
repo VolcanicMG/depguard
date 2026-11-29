@@ -98,7 +98,9 @@ func npmGraph(raw []byte) (*Graph, error) {
 		// The root project is the "" key: its declared deps are the Roots.
 		if path == "" {
 			for _, name := range p.allDeps() {
-				g.Roots[name] = true
+				if validNpmName(name) {
+					g.Roots[name] = true
+				}
 			}
 			continue
 		}
@@ -106,15 +108,19 @@ func npmGraph(raw []byte) (*Graph, error) {
 		if idx < 0 {
 			continue // workspace/link entry — not a registry package
 		}
+		// Names land on the human's terminal: anything that isn't an npm name
+		// (control bytes, traversal, junk) never enters the graph.
 		name := path[idx+len("node_modules/"):]
-		if name == "" {
+		if !validNpmName(name) {
 			continue
 		}
 		if p.Version != "" {
 			g.addVersion(name, p.Version)
 		}
 		for _, dep := range p.allDeps() {
-			g.addEdge(name, dep)
+			if validNpmName(dep) {
+				g.addEdge(name, dep)
+			}
 		}
 	}
 	return g, nil

@@ -159,7 +159,9 @@ func pnpmDepName(key, val string) string {
 func yarnGraph(raw []byte, roots []string) (*Graph, error) {
 	g := newGraph()
 	for _, r := range roots {
-		g.Roots[r] = true
+		if validNpmName(r) {
+			g.Roots[r] = true
+		}
 	}
 	cur, workspace, depMap := "", false, ""
 	sawDesc := false
@@ -178,6 +180,9 @@ func yarnGraph(raw []byte, roots []string) (*Graph, error) {
 			}
 			sawDesc = true
 			cur, workspace = yarnDescName(first), strings.Contains(desc, "@workspace:")
+			if !validNpmName(cur) {
+				cur = "" // not a package name: nothing of it enters the graph
+			}
 			continue
 		}
 		if cur == "" {
@@ -191,7 +196,7 @@ func yarnGraph(raw []byte, roots []string) (*Graph, error) {
 				g.addVersion(cur, strings.Trim(rest, `"`))
 			}
 		case 4:
-			if !depMaps[depMap] {
+			if !depMaps[depMap] || !validNpmName(key) {
 				continue
 			}
 			if workspace {

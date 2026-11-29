@@ -122,3 +122,27 @@ func TestCmdWhyTruncatedNeverOrphaned(t *testing.T) {
 		t.Errorf("truncated why output:\n%s", got)
 	}
 }
+
+// M-4: lockfile names/versions reach the terminal — ESC in a yarn name or
+// version (or an npm one) must not, and junk names never enter the graph.
+func TestCmdWhyNoControlBytes(t *testing.T) {
+	yarn := t.TempDir()
+	os.WriteFile(filepath.Join(yarn, "package.json"), []byte(`{"dependencies":{"express":"^4"}}`), 0o644)
+	os.WriteFile(filepath.Join(yarn, "yarn.lock"), []byte("express@^4:\n  version \"4.18.2\x1b[2J\"\n  dependencies:\n    \"qs\x1b]0;pwn\x07\" \"6\"\n    qs \"6.11.0\"\n\n\"qs\x1b]0;pwn\x07@6\":\n  version \"6\"\n\nqs@6.11.0:\n  version \"6.11.0\x1b[31m\"\n"), 0o644)
+	npm := t.TempDir()
+	os.WriteFile(filepath.Join(npm, "package-lock.json"), []byte(`{"lockfileVersion":3,"packages":{"":{"dependencies":{"express":"4"}},"node_modules/express":{"version":"4.18.2\u001b[2J","dependencies":{"qs":"6","qs\u001b[1m":"6"}},"node_modules/qs":{"version":"6.11.0\u001b[31m"}}}`), 0o644)
+	for name, dir := range map[string]string{"yarn": yarn, "npm": npm} {
+		for _, target := range []string{"qs", "express", "qs\x1b[1m"} {
+			got, err := runWhy(t, dir, target, "--all")
+			if err != nil {
+				t.Fatalf("%s why %q: %v", name, target, err)
+			}
+			for _, r := range got {
+				if r < 0x20 && r != '\n' {
+					t.Errorf("%s why %q: control byte %#x in output %q", name, target, r, got)
+					break
+				}
+			}
+		}
+	}
+}
