@@ -342,8 +342,7 @@ func TestPnpmBuildPolicy(t *testing.T) {
 	}{
 		{"list in package.json", `{"pnpm":{"onlyBuiltDependencies":["a"]}}`, "", "9.0.0", map[string]bool{"a": true, "b": false}},
 		{"empty list builds nothing", `{"pnpm":{"onlyBuiltDependencies":[]}}`, "", "9.0.0", map[string]bool{"a": false}},
-		{"workspace block list", `{}`, "packages:\n  - 'pkgs/*'\nonlyBuiltDependencies:\n  - a # the bundler\n  - '@s/c'\nother: 1\n", "10.0.0", map[string]bool{"a": true, "@s/c": true, "b": false}},
-		{"workspace unindented list", `{}`, "onlyBuiltDependencies:\n- a\n", "10.0.0", map[string]bool{"a": true, "b": false}},
+		{"workspace block list", `{}`, "---\n# monorepo\npackages:\n  - 'pkgs/*'\nonlyBuiltDependencies:\n  - a # the bundler\n  - '@s/c'\n", "10.0.0", map[string]bool{"a": true, "@s/c": true, "b": false}},
 		{"workspace flow list", `{}`, "onlyBuiltDependencies: [a, 'b'] # ok\n", "10.0.0", map[string]bool{"a": true, "b": true, "c": false}},
 		{"pnpm 9 ran: builds all", `{}`, "", "9.15.0", map[string]bool{"a": true}},
 		{"pnpm 10 ran: builds none", `{}`, "", "10.0.0", map[string]bool{"a": false}},
@@ -697,5 +696,40 @@ func TestPnpmPolicyIgnoresStaleModulesYAML(t *testing.T) {
 	}
 	if allow, _ := pnpmBuildPolicy(dir, old.Add(-time.Minute)); !allow("a") {
 		t.Error("a .modules.yaml written after the install start was not trusted")
+	}
+}
+
+// NEW-1: pnpm-workspace.yaml is read through an ALLOWLIST grammar. Valid but
+// unusual YAML that could hide a build key must never let esbuild build (pnpm 9
+// ran, so a missed never-list or a misread only-list would allow it).
+func TestPnpmWorkspaceAllowlistGrammar(t *testing.T) {
+	for name, ws := range map[string]string{
+		"doc start + flow mapping": "--- {neverBuiltDependencies: [esbuild]}\n",
+		"whole doc indented":       "  neverBuiltDependencies:\n    - esbuild\n",
+		"leading-space flow map":   " {neverBuiltDependencies: [esbuild]}\n",
+		"unindented block item":    "neverBuiltDependencies:\n- esbuild\n",
+		"flow list on next line":   "neverBuiltDependencies:\n  [esbuild]\n",
+		"block scalar":             "neverBuiltDependencies: >-\n  esbuild\n",
+		"tagged list":              "neverBuiltDependencies: !!seq [esbuild]\n",
+		"anchored list":            "neverBuiltDependencies: &a [esbuild]\n",
+		"quoted key":               "\"neverBuiltDependencies\": [esbuild]\n",
+		"key space colon":          "neverBuiltDependencies : [esbuild]\n",
+		"second document":          "packages: [a]\n---\nonlyBuiltDependencies: [esbuild]\n",
+		"tab indent":               "neverBuiltDependencies:\n\t- esbuild\n",
+		"scalar elsewhere":         "neverBuiltDependencies:\n  - esbuild\nnodeLinker: isolated\n",
+		"nested map elsewhere":     "catalog:\n  react: ^18\nneverBuiltDependencies:\n  - esbuild\n",
+		"unquoted @ item":          "neverBuiltDependencies:\n  - @x/esbuild\n",
+		"alias item":               "neverBuiltDependencies:\n  - *esb\n",
+		"escaped quoted item":      "neverBuiltDependencies:\n  - \"es\\u0062uild\"\n",
+	} {
+		allow, problem := pnpmBuildPolicy(writePolicyDir(t, `{}`, ws, "9.0.0"), time.Time{})
+		if allow("esbuild") {
+			t.Errorf("%s: esbuild allowed (problem=%q)", name, problem)
+		}
+	}
+	// Inside the grammar it still reads normally.
+	allow, problem := pnpmBuildPolicy(writePolicyDir(t, `{}`, "---\npackages:\n  - \"apps/*\"\nneverBuiltDependencies: [esbuild, 'core-js'] # no\n", "9.0.0"), time.Time{})
+	if problem != "" || allow("esbuild") || allow("core-js") || !allow("other") {
+		t.Errorf("in-grammar file: problem=%q esbuild=%v core-js=%v other=%v", problem, allow("esbuild"), allow("core-js"), allow("other"))
 	}
 }

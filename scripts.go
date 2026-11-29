@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"depguard/internal/approvals"
 	"depguard/internal/box"
@@ -495,8 +496,8 @@ func pnpmBuildPolicy(dir string, installStart time.Time) (allow func(name string
 	}
 	if ws, err := os.ReadFile(filepath.Join(dir, "pnpm-workspace.yaml")); err == nil {
 		ws = bytes.TrimPrefix(ws, []byte("\xef\xbb\xbf")) // pnpm's YAML reader skips a BOM too
-		if why := yamlBeyondReach(ws); why != "" {
-			return none, "pnpm-workspace.yaml " + why + " — guard can't read it exactly"
+		if why := yamlOutsideGrammar(ws); why != "" {
+			return none, "pnpm-workspace.yaml " + why
 		}
 		for _, key := range pnpmBuildKeys {
 			l, present, understood := yamlTopList(ws, key)
@@ -620,23 +621,86 @@ func yamlTopList(raw []byte, key string) (list []string, present, understood boo
 	return list, present, understood
 }
 
-// yamlBeyondReach names YAML syntax that could make pnpm see a build key or
-// value guard's line reader doesn't (so guard's never-list could be NARROWER
-// than pnpm's): a top-level flow mapping, complex key, merge key, directive,
-// anchor, alias or tag, or a double-quoted scalar/key with an escape. ""
-// when none is present.
-func yamlBeyondReach(raw []byte) string {
-	for _, ln := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
-		for _, p := range []string{"{", "?", "<<", "%", "&", "*", "!"} {
-			if strings.HasPrefix(ln, p) {
-				return "has a top-level " + strconv.Quote(p) + " construct"
+// yamlOutsideGrammar checks pnpm-workspace.yaml against an ALLOWLIST: the
+// only YAML guard's line reader is trusted to read exactly as pnpm does. Each
+// non-blank, non-comment line must be one of
+//
+//	name:                 a column-0 plain key ([A-Za-z0-9_-]+)
+//	name: [a, 'b']        …with an inline flow list of plain items
+//	  - item              an indented block item (plain, or quoted w/o escapes)
+//	---                   a lone document start, only before any content
+//
+// with an optional trailing " # comment". Anything else (scalars, maps,
+// anchors, tags, flow mappings, indented keys, multi-docs…) returns a reason:
+// guard then runs NO dependency scripts rather than read it differently.
+func yamlOutsideGrammar(raw []byte) string {
+	content := false
+	for n, ln := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		t := strings.TrimSpace(ln)
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		ok := false
+		switch {
+		case ln == "---" || strings.TrimRight(ln, " ") == "---":
+			ok = !content
+		case ln[0] == ' ':
+			item, isItem := strings.CutPrefix(t, "- ")
+			_, valid := plainItem(stripYAMLComment(strings.TrimSpace(item)))
+			ok = isItem && valid
+		default:
+			key, rest, hasColon := strings.Cut(ln, ":")
+			ok = hasColon && plainKey(key)
+			if rest = stripYAMLComment(strings.TrimSpace(rest)); ok && rest != "" {
+				ok = strings.HasPrefix(rest, "[") && strings.HasSuffix(rest, "]")
+				for _, v := range strings.Split(rest[min(1, len(rest)):max(len(rest)-1, 1)], ",") {
+					if v = strings.TrimSpace(v); v != "" {
+						_, valid := plainItem(v)
+						ok = ok && valid
+					}
+				}
 			}
 		}
-		if q := strings.IndexByte(ln, '"'); q >= 0 && strings.Contains(ln[q:], "\\") {
-			return "has an escape in a double-quoted string"
+		if !ok {
+			return fmt.Sprintf("line %d (%q) is outside the YAML subset guard reads", n+1, truncate(printable(ln), 40))
 		}
+		content = true
 	}
 	return ""
+}
+
+func plainKey(k string) bool {
+	if k == "" {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		if c := k[i]; !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// plainItem accepts a list item: unquoted [A-Za-z0-9/._~+-] (YAML indicators
+// like @ * & ! can't start it, so none are allowed), or fully single/double
+// quoted with no quote, backslash or control byte inside.
+func plainItem(v string) (string, bool) {
+	if len(v) >= 2 && (v[0] == '\'' || v[0] == '"') && v[len(v)-1] == v[0] {
+		in := v[1 : len(v)-1]
+		if in == "" || strings.ContainsAny(in, `'"\`) || strings.IndexFunc(in, unicode.IsControl) >= 0 {
+			return "", false
+		}
+		return in, true
+	}
+	if v == "" {
+		return "", false
+	}
+	for i := 0; i < len(v); i++ {
+		if c := v[i]; !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.IndexByte("/._~+-", c) >= 0) {
+			return "", false
+		}
+	}
+	return v, true
 }
 
 // stripYAMLComment drops a trailing " #…" (or a whole "#…") comment.
