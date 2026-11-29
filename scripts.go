@@ -259,7 +259,7 @@ func printScanReport(key string, rep scanner.Report, sdist bool) {
 	}
 	sort.Strings(phases) // stable order; map iteration is random
 	for _, phase := range phases {
-		fmt.Printf("   %s: %s\n", printable(phase), wrapIndent(printable(rep.Scripts[phase]), 76, "      "))
+		fmt.Printf("   %s: %s\n", printable(phase), wrapIndent(headTail(printable(rep.Scripts[phase]), 4096), 76, "      "))
 	}
 	if len(rep.Findings) > 0 {
 		fmt.Println("   static scan:")
@@ -622,6 +622,18 @@ func yamlScalar(v string) (string, bool) {
 		return "", false
 	}
 	return v, true
+}
+
+// headTail keeps a long command readable at the prompt: past max bytes it
+// shows the first and last max/2 bytes around "[N bytes hidden]" — the tail is
+// where a payload behind a harmless prefix sits, so it is never the part cut.
+func headTail(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	head := strings.ToValidUTF8(s[:max/2], "")
+	tail := strings.ToValidUTF8(s[len(s)-max/2:], "")
+	return fmt.Sprintf("%s … [%d bytes hidden] … %s", head, len(s)-len(head)-len(tail), tail)
 }
 
 // wrapIndent hard-wraps s every width bytes (runes kept whole), continuing each
