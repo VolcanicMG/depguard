@@ -11,7 +11,20 @@ Companion to [DESIGN.md](DESIGN.md) (the *why*) and [README.md](../README.md) (t
 
 ```
  depguard/
- ├── main.go                     CLI dispatch + the install/check orchestration
+ ├── main.go                     `main()`, command dispatch switch, usage text
+ ├── cmd_install.go              install / ci / pip install: buildInstall, cmdInstall, installPip, installGates, blocked/waiver reports
+ ├── scripts.go                  lifecycle-script approval + boxed run: handleScripts, promptApproval, runApproved, runRootScripts
+ ├── cmd_check.go                `guard check` flow: cmdCheck, gatherCheck, CheckResult, waiver-ID + advisory/cooldown filtering helpers
+ ├── gates.go                    check gates: integrity, maintainers, new-deps, licenses, provenance, advisories, secrets
+ ├── gate_freshness.go           cooldown gate: checkFreshness, confirmCooldown, pinAndReinstall / pinPackageJSON
+ ├── prompt.go                   interactive confirms: confirmThroughWarnings, askpass / /dev/tty promptChoice
+ ├── snapshot.go                 git-ref lockfile snapshots for hooks/check: snapshot, hookSnapshot, refLockfile, push-ref parsing
+ ├── cmd_init.go / cmd_clean.go / cmd_prewarm.go / cmd_scan.go / cmd_why.go / cmd_sbom.go
+ │                               one file per command: init (+ detectManager), clean, prewarm, scan, why, sbom
+ ├── cmd_waivers.go              approve / ignore / allow / secret-add (+ validWaiverID)
+ ├── cmd_status.go / cmd_config.go   `guard status` rows, `guard config`
+ ├── util.go                     shared helpers: stdinIsTTY, promptYN, truncate, tail, progressPrinter
+ ├── *_test.go                   tests sit next to the file they exercise; shared fixtures in helpers_test.go
  ├── mcp.go                      `guard mcp`: stdio JSON-RPC MCP server (zero-dep)
  ├── pip_sdist.go                pip --allow-sdist: the sdist admission loop (scan →
  │                               approve → boxed trial build) before pip builds
@@ -267,20 +280,20 @@ the shared history.
 | New MCP tool | `mcp.go` `toolDefs()` + `callTool()` — keep the untrusted-data banner |
 | Signature/keyring behavior | `provenance/provenance.go`; wired in `proxy.go` `rewrite()` |
 | Maintainer-change heuristic | `maintainer/maintainer.go` `changesFor()` |
-| Build-provenance verification | `attestation/attestation.go` — `verifyOne` (DSSE + Fulcio chain) then `bindStatement` (digest bind + signer↔source repo via `githubRepoPath`); gated by `flag: provenance`, wired in `main.go` `checkProvenance` |
-| License-policy gate | `license/license.go` (SPDX deny/allow); wired in `main.go` `checkLicenses` |
-| SBOM output (CycloneDX / SPDX) | `sbom/sbom.go`; `main.go` `cmdSBOM` |
-| `guard why` dependency graph | `lockfile/graph.go` (`BuildGraph` / `Paths`); `main.go` `cmdWhy` |
+| Build-provenance verification | `attestation/attestation.go` — `verifyOne` (DSSE + Fulcio chain) then `bindStatement` (digest bind + signer↔source repo via `githubRepoPath`); gated by `flag: provenance`, wired in `gates.go` `checkProvenance` |
+| License-policy gate | `license/license.go` (SPDX deny/allow); wired in `gates.go` `checkLicenses` |
+| SBOM output (CycloneDX / SPDX) | `sbom/sbom.go`; `cmd_sbom.go` `cmdSbom` |
+| `guard why` dependency graph | `lockfile/graph.go` (`BuildGraph` / `Paths`); `cmd_why.go` `cmdWhy` |
 | Another lockfile format | `lockfile/altlock.go` + dispatch in `lockfile.go` `parseNamed`; set `Pkg.FromRegistry` if the format omits tarball URLs, `Pkg.Ecosystem` if it isn't npm |
-| pip / requirements.txt behavior | parser `lockfile/requirements.go`; PyPI lookups `freshness.go` (`pypiPublishTime`/`pypiLatestSafe`); `config.RegistryFor`; install filter `registry/pypi.go`; `main.go` `detectManager` ("pip"), `installPip` / `buildInstall("pip")` / `pipEnv`, ecosystem gates in `cmdCheck`/`gatherCheck`/`installGates`/`checkLockfileIntegrity` |
-| Lockfile-integrity gate scope | `main.go` `checkableDep` / `hasTarballURL` — used by BOTH `gatherCheck` and `checkLockfileIntegrity` |
+| pip / requirements.txt behavior | parser `lockfile/requirements.go`; PyPI lookups `freshness.go` (`pypiPublishTime`/`pypiLatestSafe`); `config.RegistryFor`; install filter `registry/pypi.go`; `cmd_init.go` `detectManager` ("pip"), `cmd_install.go` `installPip` / `buildInstall("pip")` / `pipEnv`, ecosystem gates in `cmdCheck`/`gatherCheck`/`installGates`/`checkLockfileIntegrity` |
+| Lockfile-integrity gate scope | `gates.go` `checkableDep` / `hasTarballURL` — used by BOTH `gatherCheck` and `checkLockfileIntegrity` |
 | New `.guardrc` key | `config/config.go` `Load()` switch + `WriteDefault` starter |
-| Secret-file gate behavior | `secrets/secrets.go` (`Find` / `matchAny` / `gitFiles`); wired in `main.go` `checkSecrets` + `gatherCheck` |
-| Cooldown accept-all / auto-pin | `main.go` `confirmCooldown` / `pinAndReinstall` / `pinPackageJSON` / `setDepVersion`; pin target from `freshness.LatestSafe` |
-| Interactive-confirm prompt path (askpass vs /dev/tty) | `main.go` `promptChoice` / `promptViaAskpass` / `askpassProgram`; used by `confirmCooldown` + `confirmThroughWarnings` |
-| VS Code askpass argv shaping (why the question isn't a single argument there) | `main.go` `vscodeAskpassArgs` — called from `promptViaAskpass` when `VSCODE_GIT_ASKPASS_MAIN` is set |
-| New waiver-id kind | `main.go` `validWaiverID` + a `<kind>WaiverID` helper |
-| Append-to-a-list command | `config.AddSecretPath` / `AddAllow` (Load → dedup → SetValue); `main.go` `cmdSecretAdd` / `cmdAllow` + dispatch case |
+| Secret-file gate behavior | `secrets/secrets.go` (`Find` / `matchAny` / `gitFiles`); wired in `gates.go` `checkSecrets` + `cmd_check.go` `gatherCheck` |
+| Cooldown accept-all / auto-pin | `gate_freshness.go` `confirmCooldown` / `pinAndReinstall` / `pinPackageJSON` / `setDepVersion`; pin target from `freshness.LatestSafe` |
+| Interactive-confirm prompt path (askpass vs /dev/tty) | `prompt.go` `promptChoice` / `promptViaAskpass` / `askpassProgram`; used by `confirmCooldown` + `confirmThroughWarnings` |
+| VS Code askpass argv shaping (why the question isn't a single argument there) | `prompt.go` `vscodeAskpassArgs` — called from `promptViaAskpass` when `VSCODE_GIT_ASKPASS_MAIN` is set |
+| New waiver-id kind | `cmd_waivers.go` `validWaiverID` + a `<kind>WaiverID` helper in `cmd_check.go` |
+| Append-to-a-list command | `config.AddSecretPath` / `AddAllow` (Load → dedup → SetValue); `cmd_waivers.go` `cmdSecretAdd` / `cmdAllow` + dispatch case |
 | Box hardening / seccomp | `box/box.go` `runArgs()` (shared by Run + RunPyBuild) + `seccompProfile` |
 | New dynamic (syscall) signal | `trace/trace.go` — add a matcher; convict only on no-build-excuse behavior |
 | Box hardening / different runtime | `box/box.go` `runArgs()`; image digest + obs Dockerfile at top (bump `obsImage` on any recipe change) |
@@ -289,12 +302,12 @@ the shared history.
 | pip builds only what was observed (version pin, stash re-check, build-requirement validation) | `pip_sdist.go` `constraintsFile` (+ `-c` on every pip call), `verifyStash`, `pickSdist` requires-python filter; `sdist.ValidRequirement` in `BuildRequires` |
 | Demo scenarios | `demo/packages.mjs` (entry + `expect` + `why`) |
 | Policy file keys | `config/config.go` `Load()` switch + `WriteDefault` starter |
-| New CLI command | `main.go` dispatch switch + a `cmdX` func |
-| Waiver kind / ID scheme | `internal/waivers/waivers.go` (`AdvisoryID`, shared with the proxy) + `main.go` `*WaiverID` helpers + `validWaiverID` |
-| `guard status` rows | `main.go` `cmdStatus` (+ `hooks.Installed`, `box.Runtime`) — read-only, OFFLINE |
+| New CLI command | `main.go` dispatch switch + a `cmdX` func in its own `cmd_x.go` |
+| Waiver kind / ID scheme | `internal/waivers/waivers.go` (`AdvisoryID`, shared with the proxy) + `cmd_check.go` `*WaiverID` helpers + `cmd_waivers.go` `validWaiverID` |
+| `guard status` rows | `cmd_status.go` `cmdStatus` (+ `hooks.Installed`, `box.Runtime`) — read-only, OFFLINE |
 | Editable `.guardrc` key (allow/config) | `config/config.go` `canonicalValue` + `writeKeyLine`; surfaced by `cmdAllow`/`cmdConfig` |
 | Terminal color | `internal/ui/ui.go` (gate = NO_COLOR + both streams TTY) |
-| Approval semantics | `approvals/approvals.go` (decisions) + `main.go` `promptApproval`/`runApproved` |
+| Approval semantics | `approvals/approvals.go` (decisions) + `scripts.go` `promptApproval`/`runApproved` |
 | Hook/CI behavior | `hooks/hooks.go` — `HookDir` follows ONLY `core.hooksPath` (a bare `.husky` dir is inert; `huskyInactive` flags it so init/status say so). `hooks/hooks.go` (the shims) — they only ever call `guard check --hook=<phase>`; bump `shimVersion` on any body change or installed shims never upgrade. `HookDir` resolves `core.hooksPath` / husky / `.git/hooks` and is shared by `Install` and `Installed` |
 | Another ecosystem | PyPI check path is the template: a parser setting `Pkg.Ecosystem`, `advisory.osvEcosystem`, `freshness` dispatch on eco, `config.RegistryFor`; install path (proxy/scanner/box) is still npm-shaped |
 

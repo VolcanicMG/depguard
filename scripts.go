@@ -1,0 +1,325 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"sort"
+
+	"depguard/internal/approvals"
+	"depguard/internal/box"
+	"depguard/internal/config"
+	"depguard/internal/lockfile"
+	"depguard/internal/scanner"
+	"depguard/internal/ui"
+)
+
+// handleScripts finds every installed package that wanted to run a lifecycle
+// script, and walks each through the ask-once approval flow.
+func handleScripts(dir string, cfg config.Config, appr *approvals.File) error {
+	entries, err := lockfile.InstalledPaths(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil // no lockfile (npm install with no package.json?) — nothing to do
+		}
+		return err
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
+
+	interactive := stdinIsTTY()
+	runtime := box.Runtime()
+	var skipped []string
+
+	// The observation image is ensured lazily: most installs have no
+	// script-bearing packages and should never pay for (or build) it.
+	boxImage, boxTraced, boxReady := "", false, false
+	ensureBox := func() {
+		if !boxReady && runtime != "" {
+			boxImage, boxTraced = box.EnsureObsImage(runtime)
+			boxReady = true
+		}
+	}
+
+	for _, e := range entries {
+		pkgDir := filepath.Join(dir, e.Path)
+		// Cheap gate first: one package.json read. The full capability sweep
+		// only runs for the few packages that actually declare scripts —
+		// otherwise installs with 1000+ deps would crawl.
+		scripts, err := scanner.ReadScripts(pkgDir)
+		if err != nil {
+			continue // not unpacked (optional dep for another platform, etc.)
+		}
+		if len(scripts) == 0 {
+			continue // ~90% of packages exit here: no scripts, nothing to decide
+		}
+		rep, err := scanner.ScanDir(pkgDir)
+		if err != nil {
+			continue
+		}
+
+		key := e.Name + "@" + e.Version
+		entry, known := appr.Get(key)
+		if known && !entry.AppliesTo(e.Integrity) {
+			// The decision was about bytes that are no longer what will run.
+			fmt.Fprintf(os.Stderr, "guard: approval for %s was for a different tarball (integrity changed) — re-review\n", key)
+			known = false
+		}
+		if known && entry.Decision == approvals.Denied {
+			fmt.Fprintf(os.Stderr, "guard: %s — scripts denied previously, skipping\n", key)
+			continue
+		}
+
+		if !known {
+			if !interactive {
+				// Never decide for the human in a non-interactive context;
+				// surface it and move on (install still succeeds — §7).
+				skipped = append(skipped, key)
+				continue
+			}
+			// Capability diff vs the previous version (DESIGN §6), opt-in via
+			// flag: new-network / new-fs. Best-effort — shown in the prompt so
+			// the human sees what THIS update added before approving.
+			var newCaps []scanner.Finding
+			if cfg.Flagged("new-network") || cfg.Flagged("new-fs") {
+				newCaps = priorCapabilityDiff(cfg, e.Name, e.Version, rep)
+			}
+			decision := promptApproval(key, rep, runtime, cfg, newCaps, false)
+			appr.Set(key, decision, "", e.Integrity)
+			if err := appr.Save(dir); err != nil {
+				return err
+			}
+			entry = approvals.Entry{Decision: decision}
+			if decision == approvals.Denied {
+				continue
+			}
+		}
+
+		// Bind a legacy (unbound) approval to the tarball it is about to run, so
+		// from here on a changed tarball re-prompts instead of inheriting the yes.
+		if appr.Bind(key, e.Integrity) {
+			if err := appr.Save(dir); err != nil {
+				return err
+			}
+		}
+
+		// Approved → run it, boxed when possible.
+		ensureBox()
+		if err := runApproved(key, dir, e.Path, entry.Decision, runtime, boxImage, boxTraced, cfg, appr); err != nil {
+			return err
+		}
+	}
+
+	if len(skipped) > 0 {
+		fmt.Fprintf(os.Stderr, "\nguard: %d package(s) want install scripts but no one was here to approve:\n", len(skipped))
+		for _, k := range skipped {
+			fmt.Fprintln(os.Stderr, "   ", k)
+		}
+		fmt.Fprintln(os.Stderr, "  Approve interactively with: guard approve <name@version>")
+	}
+	return nil
+}
+
+// promptApproval shows the static scan verdict and asks the §7 question.
+// The human sees what the script DOES before deciding — that's the whole point.
+// newCaps holds capabilities this version added over the previous one (§6
+// diff), shown prominently because "newly opened a socket" is higher signal
+// than the absolute capability list.
+func promptApproval(key string, rep scanner.Report, runtime string, cfg config.Config, newCaps []scanner.Finding, sdist bool) approvals.Decision {
+	printScanReport(key, rep, sdist)
+	if len(newCaps) > 0 {
+		fmt.Println("   " + ui.Warn() + " NEW since the previous version:")
+		for _, f := range newCaps {
+			fmt.Printf("     + [%s] %s\n", f.Severity, f.What)
+		}
+	}
+
+	if runtime != "" {
+		if sdist {
+			fmt.Printf("   It is trial-built BOXED first (no network, nothing on the host writable, %s); pip builds it on the host only if that run is clean.\n", runtime)
+		} else {
+			fmt.Printf("   Script would run BOXED: no network, package dir only (%s).\n", runtime)
+		}
+		if promptYN("   Allow?") {
+			return approvals.ApprovedBoxed
+		}
+		return approvals.Denied
+	}
+
+	// §9 warn-approve: no container runtime on this machine.
+	if cfg.NoContainerFallback == config.FallbackFail {
+		fmt.Println("   No container runtime and policy is 'fail' — denying.")
+		return approvals.Denied
+	}
+	fmt.Println("   " + ui.Warn() + " No container runtime found (docker/podman).")
+	fmt.Println("   Running this " + map[bool]string{false: "script", true: "build"}[sdist] + " means executing its code on your machine, UNCONTAINED.")
+	if promptYN("   Run uncontained anyway?") {
+		return approvals.ApprovedUncontained
+	}
+	return approvals.Denied
+}
+
+// printScanReport shows what a package would run and what the static scan saw —
+// the facts behind the approval question, also printed when no one can answer.
+func printScanReport(key string, rep scanner.Report, sdist bool) {
+	what := "install scripts"
+	if sdist {
+		what = "a source build (setup.py / build backend)"
+	}
+	fmt.Printf("\n── %s wants to run %s ──\n", key, what)
+	phases := make([]string, 0, len(rep.Scripts))
+	for phase := range rep.Scripts {
+		phases = append(phases, phase)
+	}
+	sort.Strings(phases) // stable order; map iteration is random
+	for _, phase := range phases {
+		fmt.Printf("   %s: %s\n", phase, truncate(rep.Scripts[phase], 80))
+	}
+	if len(rep.Findings) > 0 {
+		fmt.Println("   static scan:")
+		for _, f := range rep.Findings {
+			fmt.Printf("     [%s] %s (%s)\n", f.Severity, f.What, f.Where)
+		}
+	} else {
+		fmt.Println("   static scan: no capability flags")
+	}
+}
+
+// runApproved executes an approved script with the strongest containment the
+// decision and machine allow, and reports what the box observed (§8).
+// An UNSAFE trace verdict converts the approval into an automatic denial:
+// the evidence outranks the human's earlier yes.
+func runApproved(key, projectDir, relPath string, d approvals.Decision, runtime, boxImage string, boxTraced bool, cfg config.Config, appr *approvals.File) error {
+	pkgDir := filepath.Join(projectDir, relPath)
+	switch {
+	case runtime != "":
+		// Fail-closed policy: if we can't observe the run (no strace image) and
+		// the repo said it won't accept unobserved output, skip rather than run
+		// caged-but-blind. Install still succeeds; the script just doesn't run.
+		if !boxTraced && cfg.UntracedFail {
+			fmt.Fprintf(os.Stderr, "guard: %s — boxed run would be UNTRACED and policy is 'fail' — skipping.\n", key)
+			return nil
+		}
+		mode := "boxed+traced"
+		if !boxTraced {
+			mode = "boxed, UNTRACED"
+		}
+		fmt.Fprintf(os.Stderr, "guard: %s — running %s (%s)...\n", key, mode, runtime)
+		res, err := box.Run(runtime, boxImage, boxTraced, cfg.UntracedFail, projectDir, relPath)
+		if err != nil {
+			return fmt.Errorf("%s box run: %w", key, err)
+		}
+		if res.Unsafe {
+			fmt.Fprintf(os.Stderr, "\nguard: %s %s behaved MALICIOUSLY in the box:\n", ui.Bad(), key)
+			for _, f := range res.Findings {
+				if f.Kind != "exec" { // execs are context; print the convictions
+					fmt.Fprintf(os.Stderr, "    [%s] %s\n", f.Kind, f.Detail)
+				}
+			}
+			fmt.Fprintln(os.Stderr, "guard: its output was DISCARDED (package dir restored) and the approval revoked.")
+			// The denial is recorded in the committed approvals file, so the
+			// evidence travels to every teammate and CI run.
+			// Keep the tarball binding: the denial is about THESE bytes.
+			prev, _ := appr.Get(key)
+			appr.Set(key, approvals.Denied, "auto-denied: unsafe behavior observed in box", prev.Integrity)
+			if err := appr.Save(projectDir); err != nil {
+				return err
+			}
+			return fmt.Errorf("%s attempted malicious actions during install", key)
+		}
+		if res.Discarded {
+			// Not a conviction — a blind spot. The script may well have been
+			// fine; we just can't say so, so we don't keep what we couldn't watch.
+			if res.ObserverLost {
+				// This one has no build-time excuse, so it is discarded under
+				// EVERY policy, not just untraced-boxed: fail.
+				fmt.Fprintf(os.Stderr, "guard: %s — observer was terminated by the script — output DISCARDED (%s).\n",
+					key, res.Summary())
+			} else if slices.Contains(res.Truncated, "trace") {
+				fmt.Fprintf(os.Stderr, "guard: %s — the script flooded the trace past its cap — output DISCARDED (%s).\n",
+					key, res.Summary())
+			} else {
+				fmt.Fprintf(os.Stderr, "guard: %s — output DISCARDED: observation incomplete (%s) and untraced-boxed is 'fail'.\n",
+					key, res.Summary())
+			}
+			return nil
+		}
+		fmt.Fprintf(os.Stderr, "guard: %s — %s\n", key, res.Summary())
+		if res.ExitCode != 0 {
+			// Network-needing builds fail in the box by design (no phone
+			// line). Show the tail so the human can tell build-bug from
+			// exfil attempt.
+			fmt.Fprintf(os.Stderr, "guard: %s script failed in the box. Output tail:\n%s\n",
+				key, tail(res.Output, 15))
+		}
+		return nil
+
+	case d == approvals.ApprovedUncontained:
+		// Policy is checked at RUN time, not just when the approval was recorded:
+		// an entry approved on a machine that had no Docker must not keep running
+		// bare after the repo tightened no-container-fallback to 'fail'.
+		if !uncontainedAllowed(cfg) {
+			fmt.Fprintf(os.Stderr, "guard: %s is approved-uncontained but no-container-fallback policy is 'fail' — skipping the uncontained run.\n", key)
+			return nil
+		}
+		// Explicit human approval recorded — the only path that runs bare.
+		fmt.Fprintf(os.Stderr, "guard: %s — running UNCONTAINED (explicitly approved)...\n", key)
+		res, err := box.RunUncontained(pkgDir)
+		if err != nil {
+			return fmt.Errorf("%s uncontained run: %w", key, err)
+		}
+		if res.ExitCode != 0 {
+			fmt.Fprintf(os.Stderr, "guard: %s script failed. Output tail:\n%s\n", key, tail(res.Output, 15))
+		}
+		return nil
+
+	default:
+		// Approved-boxed but no runtime here (e.g. teammate had Docker,
+		// this machine doesn't): fail closed, explain how to proceed.
+		fmt.Fprintf(os.Stderr, "guard: %s approved for BOXED runs only and no container runtime is available — skipped.\n", key)
+		fmt.Fprintf(os.Stderr, "guard: install docker/podman, or re-approve with: guard approve %s --uncontained\n", key)
+		return nil
+	}
+}
+
+// uncontainedAllowed reports whether policy permits running a script with NO
+// sandbox at all. Consulted at every uncontained run and before recording an
+// uncontained approval, so the two can't disagree.
+func uncontainedAllowed(cfg config.Config) bool {
+	return cfg.NoContainerFallback != config.FallbackFail
+}
+
+// runRootScripts replays the root project's own lifecycle scripts — trusted
+// code from the repo itself, run normally (not boxed). `prepare` is included
+// here, unlike for registry deps: npm runs prepare for the ROOT project on
+// install (husky and friends depend on that).
+func runRootScripts(dir string) error {
+	raw, err := os.ReadFile(filepath.Join(dir, "package.json"))
+	if err != nil {
+		return nil // no root manifest — nothing to run
+	}
+	var pkg struct {
+		Scripts map[string]string `json:"scripts"`
+	}
+	if json.Unmarshal(raw, &pkg) != nil {
+		return nil
+	}
+	any := false
+	for _, p := range []string{"preinstall", "install", "postinstall", "prepare"} {
+		if _, ok := pkg.Scripts[p]; ok {
+			any = true
+			break
+		}
+	}
+	if !any {
+		return nil
+	}
+	fmt.Fprintln(os.Stderr, "guard: running the project's own lifecycle scripts (trusted)...")
+	cmd := exec.Command("sh", "-c",
+		`for s in preinstall install postinstall prepare; do npm run "$s" --if-present || exit $?; done`)
+	cmd.Dir = dir
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	return cmd.Run()
+}
