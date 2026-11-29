@@ -743,28 +743,30 @@ func TestModulesYAMLFreshnessStrict(t *testing.T) {
 // ran, so a missed never-list or a misread only-list would allow it).
 func TestPnpmWorkspaceAllowlistGrammar(t *testing.T) {
 	for name, ws := range map[string]string{
-		"doc start + flow mapping": "--- {neverBuiltDependencies: [esbuild]}\n",
-		"whole doc indented":       "  neverBuiltDependencies:\n    - esbuild\n",
-		"leading-space flow map":   " {neverBuiltDependencies: [esbuild]}\n",
-		"unindented block item":    "neverBuiltDependencies:\n- esbuild\n",
-		"flow list on next line":   "neverBuiltDependencies:\n  [esbuild]\n",
-		"block scalar":             "neverBuiltDependencies: >-\n  esbuild\n",
-		"tagged list":              "neverBuiltDependencies: !!seq [esbuild]\n",
-		"anchored list":            "neverBuiltDependencies: &a [esbuild]\n",
-		"quoted key":               "\"neverBuiltDependencies\": [esbuild]\n",
-		"key space colon":          "neverBuiltDependencies : [esbuild]\n",
-		"second document":          "packages: [a]\n---\nonlyBuiltDependencies: [esbuild]\n",
-		"tab indent":               "neverBuiltDependencies:\n\t- esbuild\n",
-		"scalar elsewhere":         "neverBuiltDependencies:\n  - esbuild\nnodeLinker: isolated\n",
-		"nested map elsewhere":     "catalog:\n  react: ^18\nneverBuiltDependencies:\n  - esbuild\n",
-		"unquoted @ item":          "neverBuiltDependencies:\n  - @x/esbuild\n",
-		"alias item":               "neverBuiltDependencies:\n  - *esb\n",
-		"escaped quoted item":      "neverBuiltDependencies:\n  - \"es\\u0062uild\"\n",
-		"bare CR in a comment":     "onlyBuiltDependencies: [esbuild] #\rneverBuiltDependencies: [esbuild]\n",
-		"bare CR (pnpm <10)":       "packages: [a] #\rneverBuiltDependencies: [esbuild]\n",
-		"NEL":                      "packages: [a] #\u0085neverBuiltDependencies: [esbuild]\n",
-		"U+2028":                   "packages: [a] #\u2028neverBuiltDependencies: [esbuild]\n",
-		"U+2029":                   "packages: [a] #\u2029neverBuiltDependencies: [esbuild]\n",
+		"doc start + flow mapping":     "--- {neverBuiltDependencies: [esbuild]}\n",
+		"whole doc indented":           "  neverBuiltDependencies:\n    - esbuild\n",
+		"leading-space flow map":       " {neverBuiltDependencies: [esbuild]}\n",
+		"unindented block item":        "neverBuiltDependencies:\n- esbuild\n",
+		"flow list on next line":       "neverBuiltDependencies:\n  [esbuild]\n",
+		"block scalar":                 "neverBuiltDependencies: >-\n  esbuild\n",
+		"tagged list":                  "neverBuiltDependencies: !!seq [esbuild]\n",
+		"anchored list":                "neverBuiltDependencies: &a [esbuild]\n",
+		"quoted key":                   "\"neverBuiltDependencies\": [esbuild]\n",
+		"key space colon":              "neverBuiltDependencies : [esbuild]\n",
+		"second document":              "packages: [a]\n---\nonlyBuiltDependencies: [esbuild]\n",
+		"tab indent":                   "neverBuiltDependencies:\n\t- esbuild\n",
+		"scalar elsewhere":             "neverBuiltDependencies:\n  - esbuild\nnodeLinker: isolated\n",
+		"nested map elsewhere":         "catalog:\n  react: ^18\nneverBuiltDependencies:\n  - esbuild\n",
+		"unquoted @ item":              "neverBuiltDependencies:\n  - @x/esbuild\n",
+		"alias item":                   "neverBuiltDependencies:\n  - *esb\n",
+		"escaped quoted item":          "neverBuiltDependencies:\n  - \"es\\u0062uild\"\n",
+		"no space after colon (only)":  "onlyBuiltDependencies:[evil]\n",
+		"no space after colon (never)": "neverBuiltDependencies:[esbuild]\n",
+		"bare CR in a comment":         "onlyBuiltDependencies: [esbuild] #\rneverBuiltDependencies: [esbuild]\n",
+		"bare CR (pnpm <10)":           "packages: [a] #\rneverBuiltDependencies: [esbuild]\n",
+		"NEL":                          "packages: [a] #\u0085neverBuiltDependencies: [esbuild]\n",
+		"U+2028":                       "packages: [a] #\u2028neverBuiltDependencies: [esbuild]\n",
+		"U+2029":                       "packages: [a] #\u2029neverBuiltDependencies: [esbuild]\n",
 	} {
 		allow, problem := pnpmBuildPolicy(writePolicyDir(t, `{}`, ws, "9.0.0"), time.Time{})
 		if allow("esbuild") {
@@ -775,5 +777,19 @@ func TestPnpmWorkspaceAllowlistGrammar(t *testing.T) {
 	allow, problem := pnpmBuildPolicy(writePolicyDir(t, `{}`, "---\npackages:\n  - \"apps/*\"\nneverBuiltDependencies: [esbuild, 'core-js'] # no\n", "9.0.0"), time.Time{})
 	if problem != "" || allow("esbuild") || allow("core-js") || !allow("other") {
 		t.Errorf("in-grammar file: problem=%q esbuild=%v core-js=%v other=%v", problem, allow("esbuild"), allow("core-js"), allow("other"))
+	}
+}
+
+// NEW-A: "key:[x]" is one plain scalar in YAML, not a key — refused, so it can
+// neither grant (only) nor be silently dropped (never).
+func TestPnpmKeyNeedsSpaceAfterColon(t *testing.T) {
+	for _, ws := range []string{"onlyBuiltDependencies:[evil]\n", "neverBuiltDependencies:[esbuild]\n", "packages:#c\n"} {
+		allow, problem := pnpmBuildPolicy(writePolicyDir(t, `{}`, ws, "10.0.0"), time.Time{})
+		if problem == "" || allow("evil") || allow("esbuild") {
+			t.Errorf("%q: problem=%q evil=%v esbuild=%v; want a problem, nothing allowed", ws, problem, allow("evil"), allow("esbuild"))
+		}
+	}
+	if _, problem := pnpmBuildPolicy(writePolicyDir(t, `{}`, "onlyBuiltDependencies: [a]\npackages:\n  - x\n", "10.0.0"), time.Time{}); problem != "" {
+		t.Errorf("valid spacing refused: %q", problem)
 	}
 }

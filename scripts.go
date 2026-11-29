@@ -628,8 +628,8 @@ func yamlTopList(raw []byte, key string) (list []string, present, understood boo
 // only YAML guard's line reader is trusted to read exactly as pnpm does. Each
 // non-blank, non-comment line must be one of
 //
-//	name:                 a column-0 plain key ([A-Za-z0-9_-]+)
-//	name: [a, 'b']        …with an inline flow list of plain items
+//	name:                 a column-0 plain key ([A-Za-z0-9_-]+), colon at EOL
+//	name: [a, 'b']        …or colon + space + an inline flow list of plain items
 //	  - item              an indented block item (plain, or quoted w/o escapes)
 //	---                   a lone document start, only before any content
 //
@@ -659,8 +659,10 @@ func yamlOutsideGrammar(raw []byte) string {
 			_, valid := plainItem(stripYAMLComment(strings.TrimSpace(item)))
 			ok = isItem && valid
 		default:
+			// "name:[x]" (no space) is ONE plain scalar in YAML, not a key:
+			// the colon must end the line or be followed by a space.
 			key, rest, hasColon := strings.Cut(ln, ":")
-			ok = hasColon && plainKey(key)
+			ok = hasColon && plainKey(key) && (rest == "" || rest[0] == ' ')
 			if rest = stripYAMLComment(strings.TrimSpace(rest)); ok && rest != "" {
 				ok = strings.HasPrefix(rest, "[") && strings.HasSuffix(rest, "]")
 				for _, v := range strings.Split(rest[min(1, len(rest)):max(len(rest)-1, 1)], ",") {
