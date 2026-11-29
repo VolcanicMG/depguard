@@ -1142,14 +1142,17 @@ repo must not be able to hang or OOM a CI `guard check`.
   `EvalSymlinks` and required to land inside `dir`.
 - **Regular files only** (a FIFO or device would block).
 - **Bounded:** 1 MiB per file (skipped + counted), file count, total bytes,
-  dir entries (batched `ReadDir`), 256 KiB per dep manifest; a cap hit marks
+  dir entries (batched `ReadDir`); dep manifests (256 KiB each) draw on
+  their own 32 MiB budget so they can't starve the walk. A cap hit marks
   the report "partial". Evidence is built lazily and clipped (≤ 200 B), so
   input size never turns into retained memory; every scan is linear.
 - Skips node_modules, VCS dirs, vendor and build output. No network;
   workspace globs and tsconfig `paths` are never resolved.
 - Output: names and paths are `printable()`-filtered on the terminal. The
   MCP tool takes an absolute directory only, carries the untrusted-data
-  banner and is trimmed to 256 KiB (`used_truncated` / `unused_truncated`).
+  banner and is trimmed until the ENCODED result is <= 256 KiB
+  (`used_truncated` / `unused_truncated`). Script flags (`--x`) are never
+  read as package names.
 
 LIMITS: a heuristic. Computed `require(x)`, globals, CLI tools called by
 name from outside package.json, and unusual plugin conventions can make a

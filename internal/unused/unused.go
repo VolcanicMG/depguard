@@ -29,6 +29,7 @@ var (
 	maxDepth               = 64
 	maxEntries             = 200000    // dir entries listed (files + dirs) before the walk stops
 	maxManifestBytes int64 = 256 << 10 // node_modules/<dep>/package.json read for bins
+	maxBinBytes      int64 = 32 << 20  // all such reads; separate so they can't starve the source walk
 	maxEvidence            = 200
 	maxEvidenceToken       = 64
 )
@@ -65,7 +66,8 @@ type Skipped struct {
 	Symlinks   int  `json:"symlinks"`
 	NotRegular int  `json:"not_regular"`
 	Unreadable int  `json:"unreadable"`
-	Truncated  bool `json:"truncated"` // file-count or byte cap hit: results are partial
+	Truncated  bool `json:"truncated"`             // file-count or byte cap hit: results are partial
+	BinsCapped bool `json:"bins_capped,omitempty"` // installed-bin manifest budget hit: some bins unresolved
 }
 
 // Report is the result of Analyze.
@@ -102,6 +104,7 @@ type analyzer struct {
 	entries        int
 	binReads       int // test hook: node_modules manifest lookups
 	noModules      bool
+	binBytes       int64
 }
 
 // Analyze reports the declared dependencies of the package.json in dir that
@@ -357,7 +360,8 @@ var nameRe = regexp.MustCompile(`^(@[a-zA-Z0-9][\w.~-]*/)?[a-zA-Z0-9][\w.~-]*$`)
 func pkgName(spec string) string {
 	// webpack loader chains ("!!raw-loader!./x", "style-loader!css-loader") and
 	// query suffixes ("pkg?raw"): the package is the first segment.
-	spec = strings.TrimLeft(spec, "!-")
+	spec = strings.TrimPrefix(spec, "-!") // never a bare '-': that is a CLI flag
+	spec = strings.TrimLeft(spec, "!")
 	if i := strings.IndexAny(spec, "?!"); i >= 0 {
 		spec = spec[:i]
 	}

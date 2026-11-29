@@ -35,6 +35,9 @@ func (a *analyzer) manifestUses(relPath string, raw []byte, scripts map[string]s
 				a.mark("@vitest/coverage-v8", ev)
 				a.mark("@vitest/coverage-istanbul", ev)
 			}
+			if strings.HasPrefix(tok, "-") { // a flag, never a package or bin
+				continue
+			}
 			for _, dep := range a.bins[tok] {
 				a.mark(dep, ev)
 			}
@@ -102,15 +105,15 @@ func (a *analyzer) installedBins(name string) []string {
 	if err != nil || !strings.HasPrefix(p, a.rootReal+string(filepath.Separator)) {
 		return nil
 	}
-	if a.bytes+maxManifestBytes > maxTotalBytes {
-		a.rep.Skipped.Truncated = true
+	if a.binBytes+maxManifestBytes > maxBinBytes {
+		a.rep.Skipped.BinsCapped = true
 		return nil
 	}
 	raw, err := readRegular(p, nil, maxManifestBytes)
 	if err != nil {
 		return nil
 	}
-	a.bytes += int64(len(raw))
+	a.binBytes += int64(len(raw))
 	var m struct {
 		Bin json.RawMessage `json:"bin"`
 	}

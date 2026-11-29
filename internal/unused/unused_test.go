@@ -428,3 +428,38 @@ func TestDeterministicKindAndUpperExt(t *testing.T) {
 		}
 	}
 }
+
+// Review round 3 #1: script flags are never packages; webpack's -! / !! loader
+// prefixes still are.
+func TestScriptFlagsNotPackages(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "package.json", `{"devDependencies":{"webpack":"1","progress":"1","watch":"1"},"scripts":{"b":"webpack --progress -watch"}}`)
+	un := unusedNames(analyze(t, dir))
+	if !un["progress"] || !un["watch"] || un["webpack"] {
+		t.Errorf("unused = %v", un)
+	}
+	for in, want := range map[string]string{"-!file-loader!./y": "file-loader", "!!raw-loader!./x": "raw-loader", "--progress": "", "-x": ""} {
+		if got := pkgName(in); got != want {
+			t.Errorf("pkgName(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// Review round 3 #3: installed-bin manifests have their own budget; exhausting
+// it must not stop the source walk.
+func TestBinBudgetDoesNotStarveWalk(t *testing.T) {
+	dir := t.TempDir()
+	var deps strings.Builder
+	for i := 0; i < 20; i++ {
+		fmt.Fprintf(&deps, `"b%d":"1",`, i)
+		write(t, dir, fmt.Sprintf("node_modules/b%d/package.json", i), `{"bin":{"x":"y"}}`)
+	}
+	write(t, dir, "package.json", `{"dependencies":{`+deps.String()+`"src-dep":"1"}}`)
+	write(t, dir, "src/a.js", `require("src-dep")`)
+	defer func(b int64) { maxBinBytes = b }(maxBinBytes)
+	maxBinBytes = maxManifestBytes + 64 // room for ~3 tiny manifests, then capped
+	r := analyze(t, dir)
+	if !r.Skipped.BinsCapped || r.Skipped.Truncated || unusedNames(r)["src-dep"] {
+		t.Errorf("skipped=%+v unused=%v", r.Skipped, unusedNames(r))
+	}
+}

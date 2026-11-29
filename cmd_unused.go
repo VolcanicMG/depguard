@@ -94,12 +94,20 @@ func unusedForMCP(dir string) (*UnusedReport, error) {
 		out.Unused = rep.Unused[:min(keepUnused, len(rep.Unused))]
 		out.UsedTruncated = len(rep.Used) - len(out.Used)
 		out.UnusedTruncated = len(rep.Unused) - len(out.Unused)
-		b, _ := json.MarshalIndent(out, "", "  ")
-		if len(b) <= mcpUnusedMaxBytes-1024 || (len(out.Used) == 0 && len(out.Unused) == 0) { // 1 KiB for the banner
+		// Measure what actually goes on the wire: the banner-wrapped tool result,
+		// JSON-encoded again (escaping makes it ~1.3x the report JSON).
+		if mcpUnusedWireSize(&out) <= mcpUnusedMaxBytes || (len(out.Used) == 0 && len(out.Unused) == 0) {
 			return &out, nil
 		}
 		keepUsed, keepUnused = len(out.Used)/2, len(out.Unused)/2
 	}
+}
+
+// mcpUnusedWireSize is the encoded size of the tool result for rep, plus
+// headroom for the JSON-RPC envelope around it.
+func mcpUnusedWireSize(rep *UnusedReport) int {
+	b, _ := json.Marshal(toolText(rep))
+	return len(b) + 128
 }
 
 // hasPackageJSON: the unused signal only applies to npm-family projects.

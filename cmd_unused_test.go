@@ -138,7 +138,7 @@ func TestMCPUnusedBounded(t *testing.T) {
 	params, _ := json.Marshal(map[string]any{"name": "find_unused_dependencies", "arguments": map[string]string{"dir": dir}})
 	res := callTool(params)
 	text := res["content"].([]map[string]any)[0]["text"].(string)
-	if len(text) > mcpUnusedMaxBytes || res["isError"] != false {
+	if wire, _ := json.Marshal(res); len(wire) > mcpUnusedMaxBytes || res["isError"] != false {
 		t.Fatalf("text = %d bytes, isError=%v: %.200s", len(text), res["isError"], text)
 	}
 	if !strings.Contains(text, `"used_truncated"`) || !strings.Contains(text, `"unused_truncated"`) {
@@ -154,6 +154,31 @@ func TestMCPUnusedDirValidation(t *testing.T) {
 		params, _ := json.Marshal(map[string]any{"name": "find_unused_dependencies", "arguments": map[string]string{"dir": d}})
 		if callTool(params)["isError"] != true {
 			t.Errorf("dir %q accepted", d)
+		}
+	}
+}
+
+// Review round 3 #2: the cap holds on the ENCODED result (escaping inflates it)
+// at every size around the boundary, and a report that fits is not trimmed.
+func TestMCPUnusedCapAtBoundary(t *testing.T) {
+	for _, n := range []int{100, 1500, 2000, 2500, 3000, 3500, 4000} {
+		dir := t.TempDir()
+		var deps strings.Builder
+		for i := 0; i < n; i++ {
+			if i > 0 {
+				deps.WriteString(",")
+			}
+			fmt.Fprintf(&deps, `"dep-%d":"1"`, i)
+		}
+		os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"dependencies":{`+deps.String()+`}}`), 0o644)
+		params, _ := json.Marshal(map[string]any{"name": "find_unused_dependencies", "arguments": map[string]string{"dir": dir}})
+		res := callTool(params)
+		wire, _ := json.Marshal(res)
+		if len(wire) > mcpUnusedMaxBytes-64 {
+			t.Errorf("n=%d: encoded result %d bytes > cap", n, len(wire))
+		}
+		if n == 100 && strings.Contains(res["content"].([]map[string]any)[0]["text"].(string), "unused_truncated") {
+			t.Error("small report was trimmed")
 		}
 	}
 }
