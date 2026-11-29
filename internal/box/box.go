@@ -675,6 +675,11 @@ func npmSpec(image string, traced bool, projectDir, relPath string) (runSpec, er
 		image:   image,
 		script:  script,
 	}
+	// The ro tree mount must be the project's own node_modules, never a
+	// symlink docker would resolve on the host.
+	if fi, err := os.Lstat(filepath.Join(projectDir, "node_modules")); err != nil || !fi.IsDir() {
+		return runSpec{}, fmt.Errorf("refusing to run %s: the project's node_modules is not a plain directory", relPath)
+	}
 	nested := filepath.Join(pkgDir, "node_modules")
 	switch fi, err := os.Lstat(nested); {
 	case os.IsNotExist(err):
@@ -884,11 +889,19 @@ func scrubbedEnv() []string {
 // Even uncontained, the environment is scrubbed to the minimum a build needs:
 // the human approved running the script, not handing it every API token
 // sitting in their shell environment.
+//
+// It runs on a fresh copy too (isolate): an uncontained script writing its own
+// files must not write through pnpm's store hardlinks into every project.
 func RunUncontained(projectDir, relPath string) (Result, error) {
 	pkgDir, err := PkgDir(projectDir, relPath)
 	if err != nil {
 		return Result{}, err
 	}
+	backupDir := pkgDir + ".guard-backup"
+	if err := isolate(pkgDir, backupDir); err != nil {
+		return Result{}, err
+	}
+	defer os.RemoveAll(backupDir) // the originals; the run's output stays
 	cmd := exec.Command("sh", "-c",
 		`for s in preinstall install postinstall; do npm run "$s" --if-present --foreground-scripts || exit $?; done`)
 	cmd.Dir = pkgDir

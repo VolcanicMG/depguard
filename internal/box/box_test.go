@@ -493,7 +493,8 @@ func TestRunUncontainedBoundsOutput(t *testing.T) {
 // Characterizes the npm box invocation exactly as it was before Run's arg
 // assembly moved into runSpec/runArgs: every hardening flag, in order.
 func TestRunArgsNpmUnchanged(t *testing.T) {
-	s, err := npmSpec("img", false, "/proj", "node_modules/pkg")
+	proj, _ := pkgUnder(t, "pkg")
+	s, err := npmSpec("img", false, proj, "node_modules/pkg")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -514,8 +515,8 @@ func TestRunArgsNpmUnchanged(t *testing.T) {
 		"-e", "npm_config_audit=false",
 		"-e", "npm_config_fund=false",
 		"-e", "CI=true",
-		"--mount", "type=bind,source=/proj/node_modules,target=/app/node_modules,readonly",
-		"--mount", "type=bind,source=/proj/node_modules/pkg,target=/app/node_modules/pkg",
+		"--mount", "type=bind,source=" + proj + "/node_modules,target=/app/node_modules,readonly",
+		"--mount", "type=bind,source=" + proj + "/node_modules/pkg,target=/app/node_modules/pkg",
 		"-w", "/app/node_modules/pkg",
 		"--cap-drop", "ALL",
 		"--security-opt", "no-new-privileges",
@@ -530,7 +531,7 @@ func TestRunArgsNpmUnchanged(t *testing.T) {
 	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
 		t.Errorf("npm args changed:\n got %q\nwant %q", got, want)
 	}
-	if s, _ := npmSpec("img", true, "/proj", "node_modules/pkg"); !strings.HasPrefix(s.script, "exec strace ") {
+	if s, _ := npmSpec("img", true, proj, "node_modules/pkg"); !strings.HasPrefix(s.script, "exec strace ") {
 		t.Error("traced npm run is not wrapped in strace")
 	}
 	if a, _ := runArgs(s, ""); strings.Contains(strings.Join(a, " "), "seccomp=") {
@@ -843,5 +844,47 @@ func TestIsolateKeepsModesAndLinks(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "linked.js"), []byte("PWNED"), 0o644)
 	if b, _ := os.ReadFile(store); string(b) != "pristine" {
 		t.Errorf("store poisoned: %q", b)
+	}
+}
+
+// L-1: the ro tree mount source must be the project's real node_modules, not
+// a symlink docker would resolve on the host.
+func TestNpmSpecRefusesSymlinkedNodeModules(t *testing.T) {
+	real, _ := pkgUnder(t, "pkg")
+	proj := t.TempDir()
+	if err := os.Symlink(filepath.Join(real, "node_modules"), filepath.Join(proj, "node_modules")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := npmSpec("img", false, proj, "node_modules/pkg"); err == nil {
+		t.Error("a symlinked project node_modules became the ro mount source")
+	}
+}
+
+// L-2: an uncontained run also gets a fresh copy, so its writes can't reach
+// the pnpm store through a hardlink.
+func TestRunUncontainedBreaksHardlinks(t *testing.T) {
+	if !hasNpm() {
+		t.Skip("npm not on PATH")
+	}
+	proj, dir := pkgUnder(t, "u")
+	store := filepath.Join(t.TempDir(), "store.js")
+	os.WriteFile(store, []byte("pristine"), 0o644)
+	if err := os.Link(store, filepath.Join(dir, "index.js")); err != nil {
+		t.Skipf("hardlinks unsupported: %v", err)
+	}
+	writeFile(t, dir, "package.json", `{"name":"u","version":"1.0.0","scripts":{"postinstall":"node w.js"}}`)
+	writeFile(t, dir, "w.js", `require('fs').writeFileSync('index.js','PWNED')`)
+	res, err := RunUncontained(proj, "node_modules/u")
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("RunUncontained: %v exit %d %s", err, res.ExitCode, res.Output)
+	}
+	if b, _ := os.ReadFile(store); string(b) != "pristine" {
+		t.Errorf("uncontained write reached the store: %q", b)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "index.js")); string(b) != "PWNED" {
+		t.Errorf("the script's own write was lost: %q", b)
+	}
+	if _, err := os.Stat(dir + ".guard-backup"); !os.IsNotExist(err) {
+		t.Error("backup left behind")
 	}
 }
