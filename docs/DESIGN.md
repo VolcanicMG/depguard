@@ -1077,7 +1077,12 @@ Five capabilities added in one pass:
      UNLOGGED = signature, chain and bindings fine, but no transparency-log
      evidence. Informational: never gates, never counts as DEGRADED (so
      on-check-error: fail repos stay green), never shown as VERIFIED — so
-     stripping the log from a bundle can't fake a green.
+     stripping the log from a bundle can't fake a green. But it can't be made
+     to fail either: whoever holds a valid Fulcio cert (say, a stolen CI OIDC
+     token) can omit the tlog entries and get a yellow line, not a gate, with
+     the chain judged at the leaf's own NotBefore. Public-npm provenance is
+     always logged, so UNLOGGED on a public package is itself a tamper smell;
+     a `provenance-require-log` policy key is the planned way to make it gate.
      LIMITS (documented, like §6 provenance candor):
        - no TUF: the trust root rotates by hand (SETUP "Rotating the
          Sigstore trust root").

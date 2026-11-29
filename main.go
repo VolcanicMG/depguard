@@ -86,7 +86,7 @@ func usage(w io.Writer) {
   guard check [--quiet] [--json] [--confirm]  re-check repo (advisories, cooldown, integrity, secret files;
                                   npm/pnpm/yarn lockfiles or pip requirements.txt)
   guard scan <dir> [--json]       static-scan one package dir (scripts, caps, injection)
-  guard why <package> [--all]     show which direct dep(s) pull a package in (npm lockfile)
+  guard why <package> [--all]     show which direct dep(s) pull a package in (npm / pnpm v6, v9 / yarn)
   guard unused [--json] [dir]     list declared deps nothing imports (report only)
   guard sbom [--spdx]             write an SBOM of installed deps to stdout (CycloneDX, or SPDX)
   guard mcp                       run as an MCP server over stdio

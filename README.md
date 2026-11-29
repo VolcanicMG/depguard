@@ -497,9 +497,6 @@ Directional, not commitments — depguard is **npm-first** today. On the radar:
   inside the box.
 - **Deeper provenance.** **TUF** trust-root rotation (Rekor inclusion + SCT landed
   in 1.4.0) — closing the gap to the full Sigstore guarantee.
-- **Unused-dependency detection.** Surface declared deps that nothing actually
-  imports — dead weight and needless attack surface — so they can be pruned
-  (a `guard unused` report / a non-blocking `guard check` signal).
 - **Signed releases.** Prebuilt binaries ship via CI on each tag with SHA256SUMS
   **and a GitHub build-provenance attestation** (`gh attestation verify` — see
   [SETUP.md](docs/SETUP.md)). Full cosign/Sigstore keyless signing of the assets,

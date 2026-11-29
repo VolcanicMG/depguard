@@ -30,7 +30,7 @@ import (
 // working tree and HEAD agree, so a too-young version that got committed anyway
 // (GUARD_SKIP, or a teammate without guard) is invisible to a HEAD diff yet is
 // exactly what the push transmits. Comparing against the remote catches it.
-// npm-only — the ref snapshots come from package-lock.json.
+// Ref snapshots come from whichever node lockfile the ref holds (InstalledAt).
 func checkFreshness(snap snapshot, cfg config.Config, quiet, all, confirm bool, wf *waivers.File, refs []pushRef, remote string) error {
 	dir := snap.dir
 	pkgs, _, err := snap.pkgs()

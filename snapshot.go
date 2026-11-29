@@ -14,13 +14,13 @@ import (
 	"depguard/internal/lockfile"
 )
 
-// headLockfile reads package-lock.json as committed at git HEAD.
+// headLockfile reads the node lockfile as committed at git HEAD.
 // ok=false when there's no git repo, no HEAD, or no committed lockfile.
 func headLockfile(dir string) ([]lockfile.Pkg, bool) { return refLockfile(dir, "HEAD") }
 
-// refLockfile parses package-lock.json as it exists at a git ref — "HEAD", a
-// sha, or "<sha>^" — without checking anything out. npm-only: InstalledBytes
-// reads npm's lockfile shape, so pnpm/yarn repos fall back to the full tree.
+// refLockfile parses the node lockfile (package-lock / shrinkwrap / pnpm / yarn,
+// via InstalledAt) as it exists at a git ref — "HEAD", a sha, or "<sha>^" —
+// without checking anything out.
 // snapshot names the lockfile state a set of gates must judge. The working tree
 // is NOT that state during a hook: at pre-commit git records the INDEX, and at
 // pre-push it transmits the pushed COMMITS. Checking the tree instead let a

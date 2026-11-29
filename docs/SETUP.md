@@ -522,6 +522,26 @@ fire: `node demo/run.mjs` ([demo/README.md](../demo/README.md)).
 
 ## 10. Troubleshooting
 
+### Upgrading to 1.4.0 — what behaves differently
+
+All deliberate hardening; each one can turn a previously green repo red or change a prompt:
+
+- **Two node lockfiles fail closed.** Any two of `package-lock.json`, `npm-shrinkwrap.json`,
+  `pnpm-lock.yaml`, `yarn.lock` (a stray `yarn.lock` beside `package-lock.json` counts) →
+  `guard install` / `ci` / `check` (text, `--json`, MCP) refuse with `ambiguous lockfiles`.
+  Delete the one your package manager doesn't use.
+- **`npm-shrinkwrap.json` is read** as npm's lockfile (npm installs it over package-lock).
+- **Approvals without a tarball hash are not saved**, and such a package re-prompts every
+  run; an unbound decision never replaces a bound one.
+- **A package's own nested `node_modules` is read-only** to its boxed script, and an entry
+  dir that appears after scripts start is refused.
+- **The approval prompt** strips control/bidi bytes; a command over ~4 KB is shown
+  head + tail, and `y` is refused until you press `v` to view all of it.
+- **yarn**: dialect is taken from the yarn binary (run in the repo), and a
+  `packageManager` pin that disagrees is refused; Berry repos with a committed `yarnPath`
+  get a notice.
+- **provenance**: bundles with no transparency-log evidence print `unlogged` (never gates).
+
 | Symptom | Cause / fix |
 |---|---|
 | `guard check` blocks on a dep you trust | review it, then `guard ignore <id> --reason "…"` (the exact line is printed under the finding) |
