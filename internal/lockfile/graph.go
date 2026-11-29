@@ -114,49 +114,91 @@ func npmGraph(raw []byte) (*Graph, error) {
 	return g, nil
 }
 
+// pathBudget caps the edges Paths may walk in one call: a hostile cyclic graph
+// can still make the walk explode, so it stops with what it found. A var so a
+// test can trip it cheaply.
+var pathBudget = 1_000_000
+
 // Paths returns dependency paths from a direct (root) dependency down to
-// target, each path a name slice like ["express", "body-parser", "qs"]. It
-// walks PARENT→CHILD edges breadth-first from every root, so the shortest
-// route through each root surfaces first. maxPaths caps the result (0 = no
-// cap) to keep deep graphs from exploding; visited-set per walk prevents
-// cycles. An empty result means target isn't reachable from any root (it may
-// not be installed, or only present as an unreferenced entry).
+// target, each path a name slice like ["express", "body-parser", "qs"],
+// shortest first within each root, roots in sorted order. maxPaths caps the
+// result (0 = no cap). An empty result means target isn't reachable from any
+// root (not installed, or only present as an unreferenced entry).
+//
+// It never walks a node that cannot reach target (a reverse reachability set
+// computed first), and walks depth-first, so every step heads toward an
+// answer: an unreachable target costs one pass over the edges, and a capped
+// query costs about maxPaths × depth instead of every simple path in the graph
+// (the old breadth-first walk enumerated all of them — exponential on a dense
+// crafted DAG).
 func (g *Graph) Paths(target string, maxPaths int) [][]string {
-	var out [][]string
-	// One BFS per root keeps each returned path rooted at a real direct dep
-	// and naturally yields the shortest path through that root first.
+	rev := map[string][]string{}
+	for from, tos := range g.Edges {
+		for to := range tos {
+			rev[to] = append(rev[to], from)
+		}
+	}
+	reaches := map[string]bool{target: true}
+	for q := []string{target}; len(q) > 0; q = q[1:] {
+		for _, p := range rev[q[0]] {
+			if !reaches[p] {
+				reaches[p] = true
+				q = append(q, p)
+			}
+		}
+	}
 	roots := make([]string, 0, len(g.Roots))
 	for r := range g.Roots {
-		roots = append(roots, r)
+		if reaches[r] {
+			roots = append(roots, r)
+		}
 	}
 	sort.Strings(roots) // deterministic output
+
+	var out [][]string
+	full := func() bool { return maxPaths > 0 && len(out) >= maxPaths }
+	budget := pathBudget
 	for _, root := range roots {
 		if root == target {
 			out = append(out, []string{root})
-			if maxPaths > 0 && len(out) >= maxPaths {
+			if full() {
 				return out
 			}
 			continue
 		}
-		queue := [][]string{{root}}
-		for len(queue) > 0 {
-			path := queue[0]
-			queue = queue[1:]
-			last := path[len(path)-1]
-			for child := range g.Edges[last] {
-				if inPath(path, child) {
-					continue // cycle guard
+		from := len(out)
+		var walk func(path []string) bool // true = stop everything
+		walk = func(path []string) bool {
+			kids := make([]string, 0, len(g.Edges[path[len(path)-1]]))
+			for k := range g.Edges[path[len(path)-1]] {
+				if reaches[k] && !inPath(path, k) { // cycle guard
+					kids = append(kids, k)
 				}
-				next := append(append([]string{}, path...), child)
-				if child == target {
+			}
+			sort.Strings(kids)
+			for _, k := range kids {
+				if budget--; budget < 0 {
+					return true
+				}
+				next := append(append([]string{}, path...), k)
+				if k == target {
 					out = append(out, next)
-					if maxPaths > 0 && len(out) >= maxPaths {
-						return out
+					if full() {
+						return true
 					}
 					continue
 				}
-				queue = append(queue, next)
+				if walk(next) {
+					return true
+				}
 			}
+			return false
+		}
+		stop := walk([]string{root})
+		mine := out[from:]
+		sort.SliceStable(mine, func(i, j int) bool { return len(mine[i]) < len(mine[j]) })
+		if stop {
+			break
 		}
 	}
 	return out

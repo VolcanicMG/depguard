@@ -1,10 +1,12 @@
 package lockfile
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 )
 
 // a small npm v3 lockfile: root depends on express (direct); express → qs and
@@ -102,4 +104,49 @@ func join(p []string) string {
 		out += s
 	}
 	return out
+}
+
+// layered builds a complete layered DAG: root → L0 (w nodes) → … → L(d-1),
+// every node linked to every node of the next layer.
+func layered(d, w int) *Graph {
+	g := newGraph()
+	g.Roots["root"] = true
+	prev := []string{"root"}
+	for l := 0; l < d; l++ {
+		var cur []string
+		for i := 0; i < w; i++ {
+			n := fmt.Sprintf("n%d_%d", l, i)
+			cur = append(cur, n)
+			for _, p := range prev {
+				g.addEdge(p, n)
+			}
+		}
+		prev = cur
+	}
+	for _, p := range prev {
+		g.addEdge(p, "bottom")
+	}
+	return g
+}
+
+// L1: a dense crafted DAG (2^25 simple paths) must not hang `guard why`:
+// unreachable target, capped reachable target, and the budget on --all.
+func TestPathsDenseDAGBounded(t *testing.T) {
+	g := layered(25, 2)
+	start := time.Now()
+	if p := g.Paths("absent", 20); len(p) != 0 {
+		t.Errorf("unreachable target returned %d paths", len(p))
+	}
+	if p := g.Paths("bottom", 20); len(p) != 20 {
+		t.Errorf("capped reachable: %d paths, want 20", len(p))
+	}
+	orig := pathBudget
+	pathBudget = 10_000
+	defer func() { pathBudget = orig }()
+	if p := g.Paths("bottom", 0); len(p) == 0 {
+		t.Error("--all under the budget found nothing")
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("dense DAG took %v", d)
+	}
 }
