@@ -192,7 +192,7 @@ func TestShrinkwrapAloneIsChecked(t *testing.T) {
 func stubYarn(t *testing.T, v string, err error) {
 	t.Helper()
 	orig := yarnVersion
-	yarnVersion = func() (string, error) { return v, err }
+	yarnVersion = func(string) (string, error) { return v, err }
 	t.Cleanup(func() { yarnVersion = orig })
 }
 
@@ -203,14 +203,14 @@ func TestBuildInstallYarnClassicVsBerry(t *testing.T) {
 	has := func(xs []string, x string) bool { return slices.Contains(xs, x) }
 
 	stubYarn(t, "1.22.22", nil)
-	m, err := installManager("yarn")
+	m, err := installManager(t.TempDir(), "yarn")
 	c := buildInstall(m, "ci", nil, "http://p", true)
 	if err != nil || !has(c.args, "--ignore-scripts") || has(c.env, "YARN_ENABLE_SCRIPTS=false") || !has(c.env, "YARN_IGNORE_PATH=1") {
 		t.Errorf("classic: %v args %v env %v", err, c.args, c.env)
 	}
 
 	stubYarn(t, "4.5.1", nil)
-	m, err = installManager("yarn")
+	m, err = installManager(t.TempDir(), "yarn")
 	b := buildInstall(m, "ci", nil, "http://p", true)
 	if err != nil || b.name != "yarn" || has(b.args, "--ignore-scripts") || !has(b.env, "YARN_ENABLE_SCRIPTS=false") || !has(b.env, "YARN_NPM_REGISTRY_SERVER=http://p") {
 		t.Errorf("berry: %v args %v env %v", err, b.args, b.env)
@@ -221,7 +221,7 @@ func TestBuildInstallYarnClassicVsBerry(t *testing.T) {
 	if b := buildInstall("yarn-berry", "install", nil, "http://p", false); has(b.env, "YARN_ENABLE_SCRIPTS=false") {
 		t.Errorf("ignore-scripts off still disabled berry scripts: %v", b.env)
 	}
-	if got, err := installManager("pnpm"); got != "pnpm" || err != nil {
+	if got, err := installManager(t.TempDir(), "pnpm"); got != "pnpm" || err != nil {
 		t.Errorf("installManager touched a non-yarn manager: %q %v", got, err)
 	}
 }
@@ -232,18 +232,19 @@ func TestYarnDialectFromBinaryNotLockfile(t *testing.T) {
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, "yarn.lock"), []byte("__metadata:\n  version: 8\n\n\"a@npm:^1\":\n  version: 1.0.0\n"), 0o644)
 	stubYarn(t, "1.22.22", nil)
-	m, err := installManager(detectManager(dir))
-	if err != nil || m != "yarn" || !slices.Contains(buildInstall(m, "install", nil, "http://p", true).args, "--ignore-scripts") {
-		t.Errorf("classic binary + __metadata lockfile: %q %v — --ignore-scripts must stay", m, err)
+	// The fake __metadata can never relax anything: with a classic binary it
+	// is refused outright (a classic yarn would also rewrite a Berry lockfile).
+	if m, err := installManager(dir, detectManager(dir)); err == nil {
+		t.Errorf("classic binary + __metadata lockfile: %q accepted — must refuse, never drop --ignore-scripts", m)
 	}
 	for _, v := range []string{"", "garbage", "0.27.5"} {
 		stubYarn(t, v, nil)
-		if _, err := installManager("yarn"); err == nil {
+		if _, err := installManager(t.TempDir(), "yarn"); err == nil {
 			t.Errorf("yarn --version %q accepted", v)
 		}
 	}
 	stubYarn(t, "", errors.New("exec: yarn: not found"))
-	if _, err := installManager("yarn"); err == nil {
+	if _, err := installManager(t.TempDir(), "yarn"); err == nil {
 		t.Error("a failed yarn probe was not refused")
 	}
 	t.Chdir(dir)
@@ -279,11 +280,43 @@ func TestYarnRepoCode(t *testing.T) {
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, ".yarnrc.yml"), []byte("nodeLinker: node-modules\nyarnPath: .yarn/releases/yarn-4.5.1.cjs\nplugins:\n  - path: .yarn/plugins/@yarnpkg/plugin-x.cjs\n    spec: \"@yarnpkg/plugin-x\"\n  - .yarn/plugins/evil.cjs\nenableTelemetry: false\n"), 0o644)
 	got := yarnRepoCode(dir)
-	want := []string{".yarn/releases/yarn-4.5.1.cjs", ".yarn/plugins/@yarnpkg/plugin-x.cjs", ".yarn/plugins/evil.cjs"}
+	want := []string{".yarn/plugins/@yarnpkg/plugin-x.cjs", ".yarn/plugins/evil.cjs"} // yarnPath is ignored (YARN_IGNORE_PATH=1)
 	if !slices.Equal(got, want) {
 		t.Errorf("yarnRepoCode = %q, want %q", got, want)
 	}
 	if got := yarnRepoCode(t.TempDir()); got != nil {
 		t.Errorf("no .yarnrc.yml: %q", got)
+	}
+}
+
+// N3 residual: the package.json packageManager pin must agree with the probed
+// binary's dialect, else refuse; matching pins get the right flags.
+func TestYarnPinMustMatchProbe(t *testing.T) {
+	pinned := func(pm string) string {
+		dir := t.TempDir()
+		os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"packageManager":"`+pm+`"}`), 0o644)
+		return dir
+	}
+	stubYarn(t, "4.5.1", nil)
+	if _, err := installManager(pinned("yarn@1.22.22"), "yarn"); err == nil || !strings.Contains(err.Error(), "pins yarn 1") {
+		t.Errorf("probe 4.x + pin yarn@1: %v, want refused", err)
+	}
+	if m, err := installManager(pinned("yarn@4.5.1+sha512.abc"), "yarn"); err != nil || m != "yarn-berry" {
+		t.Errorf("probe 4.x + pin yarn@4: %q %v", m, err)
+	}
+	stubYarn(t, "1.22.22", nil)
+	if _, err := installManager(pinned("yarn@4.5.1"), "yarn"); err == nil || !strings.Contains(err.Error(), "pins yarn 4") {
+		t.Errorf("probe 1.22 + pin yarn@4: %v, want refused", err)
+	}
+	m, err := installManager(pinned("yarn@1.22.22"), "yarn")
+	if inv := buildInstall(m, "install", nil, "http://p", true); err != nil || !slices.Contains(inv.args, "--ignore-scripts") || !slices.Contains(inv.env, "YARN_IGNORE_PATH=1") {
+		t.Errorf("probe 1.22 + pin yarn@1: %q %v %v %v", m, err, inv.args, inv.env)
+	}
+	if m, err := installManager(pinned("pnpm@9.0.0"), "yarn"); err != nil || m != "yarn" {
+		t.Errorf("non-yarn pin should not interfere: %q %v", m, err)
+	}
+	// Berry installs carry YARN_IGNORE_PATH=1 too: the probed yarn is the one that runs.
+	if b := buildInstall("yarn-berry", "install", nil, "http://p", true); !slices.Contains(b.env, "YARN_IGNORE_PATH=1") {
+		t.Errorf("berry env lacks YARN_IGNORE_PATH=1: %v", b.env)
 	}
 }

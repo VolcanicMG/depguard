@@ -1060,9 +1060,11 @@ Five capabilities added in one pass:
      Scripts off: --ignore-scripts for npm/pnpm/yarn classic; yarn Berry (no
      such flag — it rejects it) gets YARN_ENABLE_SCRIPTS=false in the env, and
      its ci is `install --immutable`. Classic vs Berry is decided by the yarn
-     BINARY (`yarn --version`, run outside the repo with YARN_IGNORE_PATH=1),
-     never by yarn.lock — an attacker writes that, and a fake __metadata line
-     on a classic yarn would have dropped --ignore-scripts. Unknown → refuse.
+     BINARY: `yarn --version` in the repo dir with YARN_IGNORE_PATH=1 — the
+     same context the install runs in (so corepack picks the same yarn), never
+     yarn.lock (an attacker writes it; a fake __metadata line on a classic yarn
+     would have dropped --ignore-scripts). Refuse on: unknown version, a
+     packageManager pin of the other dialect, a Berry lockfile under classic.
      v1.4.0: boxed script approval for pnpm (real .pnpm/<name>@<ver> dirs,
      respecting onlyBuiltDependencies — guard only narrows what pnpm would run:
      keys are read exactly, unreadable build config runs nothing, and the pnpm

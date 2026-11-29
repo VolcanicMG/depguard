@@ -432,8 +432,11 @@ others leave.
   virtual store, the global virtual store or a hoisted/pnp linker runs nothing); under
   **yarn** scripts stay disabled (classic: `--ignore-scripts` + `YARN_IGNORE_PATH=1`;
   Berry, which has no such flag: `YARN_ENABLE_SCRIPTS=false`, and `guard ci` →
-  `install --immutable` — which one is decided by the yarn **binary's** version, never
-  the repo's `yarn.lock`; an unknown yarn refuses the install) and guard
+  `install --immutable` — which one is decided by the yarn **binary's** version, probed
+  in the repo exactly as the install runs it, never by the repo's `yarn.lock`; an
+  unknown yarn, a `packageManager` pin of the other dialect, or a Berry lockfile under a
+  classic yarn refuses the install; both run with `YARN_IGNORE_PATH=1`, so a committed
+  `yarnPath` binary is never used) and guard
   says so. An entry with no integrity hash (any manager: bundled, git,
   `file:`) re-prompts every time and a yes for it is never saved — there's nothing to
   bind it to, and an unbound approval would match any bytes. An unbound decision

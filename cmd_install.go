@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -79,7 +81,9 @@ func buildInstall(mgr, sub string, userArgs []string, proxyURL string, ignoreScr
 		// Berry has no --ignore-scripts (it rejects the flag): scripts go off
 		// through its own setting, in the env so a .yarnrc.yml can't turn
 		// them back on.
-		env := append([]string{}, regEnv...)
+		// YARN_IGNORE_PATH=1 here too: the yarn that runs must be the one
+		// installManager probed, not a repo-committed yarnPath binary.
+		env := append(append([]string{}, regEnv...), "YARN_IGNORE_PATH=1")
 		if ignoreScripts {
 			env = append(env, "YARN_ENABLE_SCRIPTS=false")
 		}
@@ -95,23 +99,24 @@ func buildInstall(mgr, sub string, userArgs []string, proxyURL string, ignoreScr
 	}
 }
 
-// yarnVersion asks the yarn BINARY what it is — never the repo's yarn.lock,
-// which an attacker writes (a fake __metadata line on a classic yarn would
-// drop --ignore-scripts and run scripts unboxed). It runs outside the repo
-// with YARN_IGNORE_PATH=1 so no repo-pinned yarn (yarnPath / yarn-path) runs.
-// A var so tests can stub it.
-var yarnVersion = func() (string, error) {
+// yarnVersion asks the yarn BINARY that the install will run what it is —
+// never the repo's yarn.lock, which an attacker writes (a fake __metadata line
+// on a classic yarn would drop --ignore-scripts and run scripts unboxed). It
+// runs in the SAME context as the install (cwd = the repo, so corepack's
+// packageManager pin picks the same yarn; YARN_IGNORE_PATH=1 like the install,
+// so no repo-committed yarnPath binary runs). A var so tests can stub it.
+var yarnVersion = func(dir string) (string, error) {
 	cmd := exec.Command("yarn", "--version")
-	cmd.Dir = os.TempDir()
+	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "YARN_IGNORE_PATH=1")
 	out, err := cmd.Output()
 	return strings.TrimSpace(string(out)), err
 }
 
 // yarnRepoCode lists the yarn code a Berry repo commits and yarn will EXECUTE
-// for the install: .yarnrc.yml's yarnPath (the yarn binary itself) and each
-// plugin path. Berry repos routinely commit these, so guard says so rather
-// than refusing.
+// for the install: each .yarnrc.yml plugin path. (yarnPath, the yarn binary
+// itself, is NOT run: installs carry YARN_IGNORE_PATH=1.) Berry repos
+// routinely commit plugins, so guard says so rather than refusing.
 func yarnRepoCode(dir string) []string {
 	raw, err := os.ReadFile(filepath.Join(dir, ".yarnrc.yml"))
 	if err != nil {
@@ -126,8 +131,6 @@ func yarnRepoCode(dir string) []string {
 		}
 		unq := func(v string) string { return strings.Trim(strings.TrimSpace(v), `'"`) }
 		switch {
-		case strings.HasPrefix(ln, "yarnPath:"):
-			out = append(out, unq(strings.TrimPrefix(ln, "yarnPath:")))
 		case inPlugins && strings.HasPrefix(t, "- path:"):
 			out = append(out, unq(strings.TrimPrefix(t, "- path:")))
 		case inPlugins && strings.HasPrefix(t, "path:"):
@@ -141,22 +144,61 @@ func yarnRepoCode(dir string) []string {
 
 // installManager refines detectManager's answer for buildInstall: "yarn"
 // becomes "yarn-berry" when the yarn binary is ≥2, whose script switch is an
-// env setting, not a flag. An unknown yarn version fails closed: guard can't
-// tell which switch turns its scripts off.
-func installManager(mgr string) (string, error) {
+// env setting, not a flag. It refuses (fails closed) when it can't be sure
+// which switch turns scripts off: an unknown version; a package.json
+// packageManager pin whose dialect (1 = classic, ≥2 = Berry) disagrees with
+// the probed binary; or a Berry yarn.lock about to be run by a classic yarn
+// (the lockfile can only ever make guard refuse, never relax).
+func installManager(dir, mgr string) (string, error) {
 	if mgr != "yarn" {
 		return mgr, nil
 	}
-	v, err := yarnVersion()
-	major, _, _ := strings.Cut(v, ".")
-	n, cerr := strconv.Atoi(major)
-	switch {
-	case err != nil || cerr != nil || n < 1:
-		return "", fmt.Errorf("can't tell which yarn this is (yarn --version: %q, %v) — refusing to install: guard must know how to turn its lifecycle scripts off", v, err)
-	case n == 1:
+	v, err := yarnVersion(dir)
+	n := yarnMajor(v)
+	if err != nil || n < 1 {
+		return "", fmt.Errorf("can't tell which yarn this is (yarn --version: %q, %v) — refusing to install: guard must know how to turn its lifecycle scripts off", printable(v), err)
+	}
+	if pin := yarnPinMajor(dir); pin > 0 && (pin == 1) != (n == 1) {
+		return "", fmt.Errorf("package.json pins yarn %d but yarn %s would run — refusing to install: the two turn lifecycle scripts off differently", pin, printable(v))
+	}
+	if n == 1 {
+		raw, _ := os.ReadFile(filepath.Join(dir, "yarn.lock"))
+		if bytes.HasPrefix(raw, []byte("__metadata:")) || bytes.Contains(raw, []byte("\n__metadata:")) {
+			return "", fmt.Errorf("yarn.lock is the Berry format but yarn %s (classic) would run — refusing to install", printable(v))
+		}
 		return "yarn", nil
 	}
 	return "yarn-berry", nil
+}
+
+// yarnMajor parses "4.5.1" → 4, or -1.
+func yarnMajor(v string) int {
+	major, _, _ := strings.Cut(strings.TrimSpace(v), ".")
+	n, err := strconv.Atoi(major)
+	if err != nil {
+		return -1
+	}
+	return n
+}
+
+// yarnPinMajor is the major of a package.json "packageManager": "yarn@N…" pin,
+// or 0 when there is none (or it isn't yarn).
+func yarnPinMajor(dir string) int {
+	b, err := os.ReadFile(filepath.Join(dir, "package.json"))
+	if err != nil {
+		return 0
+	}
+	var pkg struct {
+		PackageManager string `json:"packageManager"`
+	}
+	if json.Unmarshal(b, &pkg) != nil {
+		return 0
+	}
+	v, ok := strings.CutPrefix(pkg.PackageManager, "yarn@")
+	if !ok {
+		return 0
+	}
+	return max(yarnMajor(v), 0)
 }
 
 // frozenArgs builds [subcmd, userArgs...] for pnpm/yarn, mapping the npm-style
@@ -201,7 +243,7 @@ func cmdInstall(npmCmd string, npmArgs []string) error {
 	}
 	// Which yarn (classic vs Berry) is decided by the binary, before anything
 	// resolves: the two turn scripts off differently.
-	imgr, err := installManager(mgr)
+	imgr, err := installManager(dir, mgr)
 	if err != nil {
 		return err
 	}
