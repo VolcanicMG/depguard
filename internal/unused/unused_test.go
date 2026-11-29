@@ -354,3 +354,77 @@ func TestEntryCapTruncates(t *testing.T) {
 		t.Errorf("entry cap not hit: %+v", r.Skipped)
 	}
 }
+
+// Review #8: a long export list still resolves its `from` (no token window).
+func TestLongExportList(t *testing.T) {
+	names := make([]string, 300)
+	for i := range names {
+		names[i] = fmt.Sprintf("Icon%d", i)
+	}
+	src := "export { " + strings.Join(names, ", ") + " } from 'icons'\nimport {\n" + strings.Join(names, ",\n") + "\n} from \"icons2\""
+	got := map[string]bool{}
+	for _, im := range findImports([]byte(src)) {
+		got[im.spec] = true
+	}
+	if !got["icons"] || !got["icons2"] {
+		t.Errorf("got %v", got)
+	}
+}
+
+// Review #9: loader chains and query suffixes resolve to the package.
+func TestPkgNameLoadersAndQueries(t *testing.T) {
+	for in, want := range map[string]string{
+		"pkg?raw": "pkg", "@s/p/x?url": "@s/p", "style-loader!css-loader": "style-loader",
+		"!!raw-loader!./x.txt": "raw-loader", "-!file-loader!./y": "file-loader", "./x?raw": "",
+	} {
+		if got := pkgName(in); got != want {
+			t.Errorf("pkgName(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// Review #10: template prefixes holding a full name, and import.meta.resolve.
+func TestTemplateAndMetaResolve(t *testing.T) {
+	src := "import(`pkg-a/${x}`); require(`@s/b/${y}`); import(`pkg-${z}`); import(`@s/${w}`); import.meta.resolve('meta-pkg');"
+	got := map[string]bool{}
+	for _, im := range findImports([]byte(src)) {
+		got[pkgName(im.spec)] = true
+	}
+	for _, w := range []string{"pkg-a", "@s/b", "meta-pkg"} {
+		if !got[w] {
+			t.Errorf("missing %s in %v", w, got)
+		}
+	}
+	if got["pkg-"] || got["pkg"] || len(got) != 3 {
+		t.Errorf("partial-name template matched: %v", got)
+	}
+}
+
+// Review #11: no node_modules — common bin/package mismatches still resolve,
+// and the reason says node_modules is missing.
+func TestKnownBinsWithoutNodeModules(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "package.json", `{"devDependencies":{"typescript":"1","@angular/cli":"1","webpack":"1","webpack-cli":"1","left-pad":"1"},
+	  "scripts":{"b":"tsc -p . && ng build && webpack"}}`)
+	r := analyze(t, dir)
+	un := unusedNames(r)
+	if un["typescript"] || un["@angular/cli"] || un["webpack"] || un["webpack-cli"] || !un["left-pad"] {
+		t.Errorf("unused = %v", un)
+	}
+	if !strings.Contains(r.Unused[0].Reason, "node_modules missing") {
+		t.Errorf("reason = %q", r.Unused[0].Reason)
+	}
+}
+
+// Review #12: a dep listed in dev AND optional reports a stable kind; .VUE ext.
+func TestDeterministicKindAndUpperExt(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		dir := t.TempDir()
+		write(t, dir, "package.json", `{"devDependencies":{"x":"1"},"optionalDependencies":{"x":"1"},"dependencies":{"v":"1"}}`)
+		write(t, dir, "App.VUE", `<template>it's</template><script>import v from "v"</script>`)
+		r := analyze(t, dir)
+		if len(r.Unused) != 1 || r.Unused[0].Kind != "devDependencies" {
+			t.Fatalf("unused = %+v", r.Unused)
+		}
+	}
+}

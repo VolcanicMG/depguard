@@ -70,6 +70,9 @@ func TestCmdUnusedNoPackageJSON(t *testing.T) {
 	if err := cmdUnused([]string{"--bogus"}); err == nil {
 		t.Error("unknown flag accepted")
 	}
+	if err := cmdUnused([]string{t.TempDir(), t.TempDir()}); err == nil || !strings.Contains(err.Error(), "usage") {
+		t.Errorf("extra positional arg: err = %v", err)
+	}
 }
 
 // The check signal is opt-in: nil unless flag: unused, and nil for non-npm dirs.

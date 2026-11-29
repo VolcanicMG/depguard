@@ -33,6 +33,8 @@ func cmdUnused(args []string) error {
 			return fmt.Errorf("usage: guard unused [--json] [dir]")
 		case dir == "":
 			dir = a
+		default:
+			return fmt.Errorf("usage: guard unused [--json] [dir] (one dir)")
 		}
 	}
 	if dir == "" {

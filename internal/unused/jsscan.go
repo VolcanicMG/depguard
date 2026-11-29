@@ -1,5 +1,7 @@
 package unused
 
+import "strings"
+
 // A tiny JS/TS tokenizer: just enough to find module specifiers in real code
 // and NOT in comments, strings or regex literals. Not a parser; it never fails,
 // it only under- or over-reports on very odd input.
@@ -9,7 +11,8 @@ type tokKind uint8
 const (
 	tIdent  tokKind = iota // identifiers, keywords and numbers
 	tString                // '…' "…" and `…` without ${}
-	tPunct                 // any other single char (incl. a template with ${})
+	tPunct                 // any other single char
+	tTmpl                  // a template with ${}: text is its static prefix
 )
 
 type token struct {
@@ -91,7 +94,11 @@ func tokenize(src []byte) []token {
 			if plain {
 				toks = append(toks, token{tString, string(src[i+1 : j])})
 			} else {
-				toks = append(toks, token{tPunct, "`"})
+				pre := string(src[i+1 : j])
+				if k := strings.Index(pre, "${"); k >= 0 {
+					pre = pre[:k]
+				}
+				toks = append(toks, token{tTmpl, pre})
 			}
 			i = j + 1
 		case c == '/' && startsRegex(toks):
@@ -137,7 +144,7 @@ func startsRegex(toks []token) bool {
 	switch t.kind {
 	case tIdent:
 		return regexAfterKeyword[t.text]
-	case tString:
+	case tString, tTmpl:
 		return false
 	}
 	return t.text != ")" && t.text != "]"
@@ -150,14 +157,37 @@ type importSpec struct {
 }
 
 // findImports returns the specifiers of static import/export-from, side-effect
-// imports, dynamic import(), require() and require.resolve().
+// imports, dynamic import(), require(), require.resolve() and
+// import.meta.resolve(). A template argument (`pkg/${x}`) counts when its
+// static prefix already holds the whole package name.
 func findImports(src []byte) []importSpec {
 	toks := tokenize(src)
 	var out []importSpec
 	at := func(i int, k tokKind, text string) bool {
 		return i < len(toks) && toks[i].kind == k && (text == "" || toks[i].text == text)
 	}
+	// arg reports the specifier at i: a string, or a template whose prefix is
+	// "<package-name>/…".
+	arg := func(i int) (string, bool) {
+		if i >= len(toks) {
+			return "", false
+		}
+		switch toks[i].kind {
+		case tString:
+			return toks[i].text, true
+		case tTmpl:
+			p := toks[i].text
+			if n := pkgName(p); n != "" && strings.HasPrefix(p, n+"/") {
+				return n, true
+			}
+		}
+		return "", false
+	}
+	stmt := -1 // index of the current statement's import/export keyword
 	for i, t := range toks {
+		if t.text == ";" {
+			stmt = -1
+		}
 		if t.kind != tIdent {
 			continue
 		}
@@ -167,36 +197,36 @@ func findImports(src []byte) []importSpec {
 		}
 		switch t.text {
 		case "require":
-			if at(i+1, tPunct, "(") && at(i+2, tString, "") {
-				out = append(out, importSpec{spec: toks[i+2].text})
-			} else if at(i+1, tPunct, ".") && at(i+2, tIdent, "resolve") && at(i+3, tPunct, "(") && at(i+4, tString, "") {
-				out = append(out, importSpec{spec: toks[i+4].text})
+			if s, ok := arg(i + 2); ok && at(i+1, tPunct, "(") {
+				out = append(out, importSpec{spec: s})
+			} else if s, ok := arg(i + 4); ok && at(i+1, tPunct, ".") && at(i+2, tIdent, "resolve") && at(i+3, tPunct, "(") {
+				out = append(out, importSpec{spec: s})
 			}
-		case "import":
-			if at(i+1, tPunct, "(") && at(i+2, tString, "") {
-				out = append(out, importSpec{spec: toks[i+2].text})
-			} else if at(i+1, tString, "") {
-				out = append(out, importSpec{spec: toks[i+1].text})
+		case "import", "export":
+			if t.text == "import" {
+				if s, ok := arg(i + 2); ok && at(i+1, tPunct, "(") {
+					out = append(out, importSpec{spec: s})
+					continue
+				}
+				if s, ok := arg(i + 6); ok && at(i+1, tPunct, ".") && at(i+2, tIdent, "meta") && at(i+3, tPunct, ".") && at(i+4, tIdent, "resolve") && at(i+5, tPunct, "(") {
+					out = append(out, importSpec{spec: s})
+					continue
+				}
+				if at(i+1, tString, "") {
+					out = append(out, importSpec{spec: toks[i+1].text})
+					continue
+				}
 			}
+			stmt = i
 		case "from":
-			if !at(i+1, tString, "") {
+			// Linear: the statement's keyword is tracked going forward, so a
+			// long `export { …hundreds of names } from 'pkg'` still resolves.
+			if !at(i+1, tString, "") || stmt < 0 {
 				continue
 			}
-			// Walk back to the statement's import/export to see if it is type-only.
-			typeOnly, found := false, false
-			for k := i - 1; k >= 0 && k >= i-256; k-- {
-				if toks[k].text == ";" {
-					break
-				}
-				if toks[k].kind == tIdent && (toks[k].text == "import" || toks[k].text == "export") {
-					found = true
-					typeOnly = at(k+1, tIdent, "type") && !at(k+2, tIdent, "from") && !at(k+2, tPunct, ",") && !at(k+2, tPunct, "=")
-					break
-				}
-			}
-			if found {
-				out = append(out, importSpec{spec: toks[i+1].text, typeOnly: typeOnly})
-			}
+			typeOnly := at(stmt+1, tIdent, "type") && !at(stmt+2, tIdent, "from") && !at(stmt+2, tPunct, ",") && !at(stmt+2, tPunct, "=")
+			out = append(out, importSpec{spec: toks[i+1].text, typeOnly: typeOnly})
+			stmt = -1
 		}
 	}
 	return out

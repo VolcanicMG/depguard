@@ -3,8 +3,10 @@
 // script, no mention in a tool config file. Report-only and offline.
 //
 // The walk treats the tree as hostile (it can be any dir an MCP client names):
-// it never follows a symlink (file or dir), reads regular files only, and is
-// bounded by per-file, file-count and total-byte caps.
+// the source walk never follows a symlink (file or dir), reads regular files
+// only, and is bounded by per-file, file-count, entry and total-byte caps. The
+// one place a symlink IS followed is node_modules/<dep>/package.json (for bin
+// names; pnpm links deps there): EvalSymlinks, then it must resolve inside dir.
 package unused
 
 import (
@@ -90,15 +92,16 @@ type manifest struct {
 
 type analyzer struct {
 	root, rootReal string
-	declared       map[string]string // name -> kind
-	used           map[string]string // declared name -> evidence
-	seen           map[string]bool   // any package name referenced (declared or not)
-	builtinUsed    string            // evidence a node builtin was imported (for @types/node)
-	bins           map[string]string // bin name -> declared dep, built once
+	declared       map[string]string   // name -> kind
+	used           map[string]string   // declared name -> evidence
+	seen           map[string]bool     // any package name referenced (declared or not)
+	builtinUsed    string              // evidence a node builtin was imported (for @types/node)
+	bins           map[string][]string // bin name -> declared deps providing it, built once
 	rep            *Report
 	bytes          int64
 	entries        int
 	binReads       int // test hook: node_modules manifest lookups
+	noModules      bool
 }
 
 // Analyze reports the declared dependencies of the package.json in dir that
@@ -129,16 +132,20 @@ func analyzeWith(dir string) (*analyzer, error) {
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return nil, fmt.Errorf("package.json: %w", err)
 	}
-	for kind, deps := range map[string]map[string]string{
-		"dependencies": m.Dependencies, "devDependencies": m.DevDependencies, "optionalDependencies": m.OptionalDependencies,
-	} {
-		for name := range deps {
-			if _, dup := a.declared[name]; !dup || kind == "dependencies" {
-				a.declared[name] = kind
+	// Fixed order, first wins: a dep listed twice reports its strongest kind.
+	for _, d := range []struct {
+		kind string
+		deps map[string]string
+	}{{"dependencies", m.Dependencies}, {"devDependencies", m.DevDependencies}, {"optionalDependencies", m.OptionalDependencies}} {
+		for name := range d.deps {
+			if _, dup := a.declared[name]; !dup {
+				a.declared[name] = d.kind
 			}
 		}
 	}
 	a.rep.Declared = len(a.declared)
+	_, err = os.Stat(filepath.Join(dir, "node_modules"))
+	a.noModules = err != nil
 	a.bins = a.binIndex()
 	a.manifestUses("package.json", raw, m.Scripts)
 	a.walk(dir, "", 0)
@@ -163,6 +170,9 @@ func (a *analyzer) reason(name string) string {
 	r := fmt.Sprintf("no import/require in %d scanned file(s), no script runs it, no tool config names it", a.rep.FilesScanned)
 	if strings.HasPrefix(name, "@types/") {
 		r = "type package whose runtime package is unused or absent; " + r
+	}
+	if a.noModules && !strings.HasPrefix(name, "@types/") {
+		r += " (node_modules missing: bins of uninstalled deps resolved from a built-in list only)"
 	}
 	if a.rep.Skipped.Truncated {
 		r += " (walk hit its cap: partial)"
@@ -292,7 +302,7 @@ func (a *analyzer) walk(dir, rel string, depth int) {
 		}
 		if isSrc {
 			code := b
-			switch filepath.Ext(name) {
+			switch strings.ToLower(filepath.Ext(name)) {
 			case ".vue", ".svelte", ".astro":
 				code = scriptBlocks(b)
 			}
@@ -345,6 +355,12 @@ var nameRe = regexp.MustCompile(`^(@[a-zA-Z0-9][\w.~-]*/)?[a-zA-Z0-9][\w.~-]*$`)
 // pkgName maps a module specifier to its package name ("" if it is relative,
 // absolute, a URL, a subpath import or otherwise not a package).
 func pkgName(spec string) string {
+	// webpack loader chains ("!!raw-loader!./x", "style-loader!css-loader") and
+	// query suffixes ("pkg?raw"): the package is the first segment.
+	spec = strings.TrimLeft(spec, "!-")
+	if i := strings.IndexAny(spec, "?!"); i >= 0 {
+		spec = spec[:i]
+	}
 	if spec == "" || strings.ContainsAny(spec, ":\\ ") || spec[0] == '.' || spec[0] == '/' || spec[0] == '#' {
 		return ""
 	}
@@ -428,7 +444,7 @@ func (a *analyzer) manifestUses(relPath string, raw []byte, scripts map[string]s
 				a.mark("@vitest/coverage-v8", ev)
 				a.mark("@vitest/coverage-istanbul", ev)
 			}
-			if dep, ok := a.bins[tok]; ok {
+			for _, dep := range a.bins[tok] {
 				a.mark(dep, ev)
 			}
 			if n := pkgName(tok); n != "" {
@@ -466,14 +482,21 @@ func scriptTokens(cmd string) []string {
 // binIndex maps bin name -> declared dep, from each installed dep's own
 // package.json (only when it resolves inside the project), falling back to the
 // unscoped package name.
-func (a *analyzer) binIndex() map[string]string {
-	idx := map[string]string{}
+func (a *analyzer) binIndex() map[string][]string {
+	idx := map[string][]string{}
+	for bin, pkgs := range knownBins {
+		for _, p := range pkgs {
+			if _, ok := a.declared[p]; ok {
+				idx[bin] = append(idx[bin], p)
+			}
+		}
+	}
 	for name := range a.declared {
 		if !strings.HasPrefix(name, "@") { // a scoped pkg has no default bin name
-			idx[name] = name
+			idx[name] = append(idx[name], name)
 		}
 		for _, b := range a.installedBins(name) {
-			idx[b] = name
+			idx[b] = append(idx[b], name)
 		}
 	}
 	return idx
@@ -516,6 +539,23 @@ func (a *analyzer) installedBins(name string) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+// knownBins: common bins whose name differs from their package, so a fresh
+// clone (no node_modules) still credits them.
+var knownBins = map[string][]string{
+	"tsc": {"typescript"}, "tsserver": {"typescript"}, "ng": {"@angular/cli"},
+	"nest": {"@nestjs/cli"}, "vue-cli-service": {"@vue/cli-service"},
+	"playwright": {"@playwright/test", "playwright"}, "babel": {"@babel/cli"},
+	"changeset": {"@changesets/cli"}, "commitlint": {"@commitlint/cli"},
+	"firebase": {"firebase-tools"}, "sequelize": {"sequelize-cli"},
+	"biome": {"@biomejs/biome"}, "svelte-kit": {"@sveltejs/kit"},
+	"storybook": {"storybook", "@storybook/cli"}, "sb": {"storybook", "@storybook/cli"},
+	"gulp": {"gulp-cli", "gulp"}, "grunt": {"grunt-cli"}, "postcss": {"postcss-cli"},
+	"_mocha": {"mocha"}, "webpack": {"webpack-cli", "webpack"}, "cdk": {"aws-cdk"},
+	"wdio": {"@wdio/cli"}, "lerna": {"lerna"}, "remix": {"@remix-run/dev"},
+	"expo": {"expo", "expo-cli"}, "react-native": {"react-native", "@react-native-community/cli"},
+	"swc": {"@swc/cli"}, "tsx": {"tsx"}, "vercel": {"vercel"}, "eas": {"eas-cli"},
 }
 
 // configKind classifies a tool config file by basename ("" = not a config).

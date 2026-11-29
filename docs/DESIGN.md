@@ -1117,8 +1117,13 @@ listing it is the cheapest risk cut there is. Report-only everywhere.
             in .js .mjs .cjs .jsx .ts .mts .cts .tsx (+ <script> of
             .vue/.svelte, .astro frontmatter); a tokenizer skips comments,
             strings, regex and template literals
+            (+ import.meta.resolve; a `pkg/${x}` template counts when its
+            static prefix holds the whole name; `pkg?raw` / loader chains
+            `a-loader!./x` resolve to the package)
           | a bin (from node_modules/<dep>/package.json, only if it resolves
-            inside the project) or package name in any package.json script
+            inside the project; plus a built-in list of bin≠package names,
+            tsc→typescript etc., for a fresh clone) or package name in any
+            package.json script
           | named in a tool config, with its shorthand expanded (eslint
             "react" → eslint-plugin-react, babel "@babel/env" → preset-env,
             prettier/postcss plugins, tsconfig "types" → @types/x,
@@ -1126,15 +1131,25 @@ listing it is the cheapest risk cut there is. Report-only everywhere.
           | @types/x when x (or a node builtin, for @types/node) is used
 ```
 
-The walk treats the tree as hostile (the MCP `dir` arg can name anything):
-`Lstat`-driven, **never follows a symlink** (file or dir — a committed
-`src/x.js -> ~/.ssh/id_rsa` is skipped, and link loops can't happen), reads
-**regular files only** (a FIFO or device would block), and caps per-file
-size (1 MiB, skipped + counted), file count and total bytes (cap hit = the
-report says "partial"). Skips node_modules, VCS dirs, vendor and build
-output. No network; workspace globs and tsconfig `paths` are never resolved.
-Names and paths are `printable()`-filtered on the terminal; MCP output
-carries the untrusted-data banner.
+The walk treats the tree as hostile: the MCP `dir` arg can name anything,
+and a PR can switch `flag: unused` on in its own `.guardrc`, so a crafted
+repo must not be able to hang or OOM a CI `guard check`.
+- **Never follows a symlink** in the source walk (file or dir — a committed
+  `src/x.js -> ~/.ssh/id_rsa` is skipped; link loops can't happen). Every
+  open is `O_NOFOLLOW|O_NONBLOCK` + an fstat-is-regular check, so a
+  lstat→open swap to a symlink or FIFO is refused too. Sole exception:
+  `node_modules/<dep>/package.json` (bins; pnpm links deps), resolved with
+  `EvalSymlinks` and required to land inside `dir`.
+- **Regular files only** (a FIFO or device would block).
+- **Bounded:** 1 MiB per file (skipped + counted), file count, total bytes,
+  dir entries (batched `ReadDir`), 256 KiB per dep manifest; a cap hit marks
+  the report "partial". Evidence is built lazily and clipped (≤ 200 B), so
+  input size never turns into retained memory; every scan is linear.
+- Skips node_modules, VCS dirs, vendor and build output. No network;
+  workspace globs and tsconfig `paths` are never resolved.
+- Output: names and paths are `printable()`-filtered on the terminal. The
+  MCP tool takes an absolute directory only, carries the untrusted-data
+  banner and is trimmed to 256 KiB (`used_truncated` / `unused_truncated`).
 
 LIMITS: a heuristic. Computed `require(x)`, globals, CLI tools called by
 name from outside package.json, and unusual plugin conventions can make a
