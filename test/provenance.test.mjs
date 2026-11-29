@@ -139,6 +139,15 @@ describe.skipIf(!merged('provenance'))('provenance — no log evidence is UNLOGG
       expect(JSON.stringify(r.out.degraded ?? [])).not.toContain('provenance');
     });
   }
+
+  it('text mode warns on stderr, still green under on-check-error: fail', async () => {
+    const doc = load(BUNDLES['semver@7.7.2'].file);
+    slsa(doc).verificationMaterial.tlogEntries = [];
+    const r = await check('semver@7.7.2', doc, { onError: 'fail', json: false });
+    expect(r.code).toBe(0);
+    expect(plain(r.stderr)).toMatch(/^guard: ⚠ provenance unlogged for semver@7\.7\.2 — \S/m);
+    expect(plain(r.stdout)).not.toMatch(/provenance semver@7\.7\.2 ←/); // never shown as VERIFIED
+  });
 });
 
 describe.skipIf(!merged('provenance'))('provenance — could-not-complete is DEGRADED', () => {
