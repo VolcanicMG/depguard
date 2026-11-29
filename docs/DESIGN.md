@@ -1042,8 +1042,9 @@ Five capabilities added in one pass:
      from a direct dependency down to a transitive one — triage for "what pulled
      this in?". v1.4.0: all node formats — package-lock, pnpm v6 + v9 (edges
      from v9's snapshots:), yarn classic (roots from package.json) and berry
-     (roots from its workspace entries). pnpm v5 is refused with an explicit
-     "unsupported lockfileVersion" error, never an empty graph.
+     (roots from its workspace entries). Only pnpm lockfileVersion 6.x and 9.x
+     are read; v5 or anything unknown is refused with an explicit "unsupported
+     lockfileVersion" error, never an empty graph.
 
  pnpm/yarn INSTALL PROXYING (buildInstall / detectManager)
    → guard install now detects the manager from the lockfile and routes npm,

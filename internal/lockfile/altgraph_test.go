@@ -326,3 +326,44 @@ func TestBuildGraphManagerPicksLockfile(t *testing.T) {
 		t.Error("pip has no graph")
 	}
 }
+
+// L2: only v6/v9 are read; nested peer parens and junk edge names don't leak
+// into the graph.
+func TestPnpmGraphVersionGateAndEdgeNames(t *testing.T) {
+	for _, v := range []string{"'5.4'", "'7.0'", "'10.0'", "'banana'"} {
+		if _, err := graphFrom(t, "pnpm", map[string]string{"pnpm-lock.yaml": "lockfileVersion: " + v + "\n\npackages:\n  a@1.0.0:\n    resolution: {integrity: x}\n"}); err == nil {
+			t.Errorf("lockfileVersion %s accepted", v)
+		}
+	}
+	g, err := graphFrom(t, "pnpm", map[string]string{"pnpm-lock.yaml": `lockfileVersion: '9.0'
+
+importers:
+  .:
+    dependencies:
+      a:
+        specifier: ^1
+        version: 1.0.0(b@2.0.0(c@3.0.0))
+
+packages:
+  a@1.0.0:
+    resolution: {integrity: x}
+  b@2.0.0:
+    resolution: {integrity: y}
+
+snapshots:
+  a@1.0.0(b@2.0.0(c@3.0.0)):
+    dependencies:
+      b: 2.0.0(c@3.0.0)
+      '../../etc': 1.0.0
+  b@2.0.0(c@3.0.0): {}
+`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pathStrings(g, "b"); !reflect.DeepEqual(got, []string{"a › b"}) {
+		t.Errorf("nested-peer edge: %v", got)
+	}
+	if g.Edges["a"]["../../etc"] {
+		t.Error("an invalid edge name entered the graph")
+	}
+}

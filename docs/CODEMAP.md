@@ -94,7 +94,7 @@ Companion to [DESIGN.md](DESIGN.md) (the *why*) and [README.md](../README.md) (t
  │                               (shared by freshness, registry/pypi, sdist)
  │   ├── lockfile/graph.go       `guard why` graph: BuildGraph(dir, manager) + Paths; npm edges
  │   ├── lockfile/altgraph.go    pnpm v6/v9 (v9 snapshots:) + yarn classic/berry graphs;
- │                               pnpm v5 → explicit unsupported error
+ │                               lockfileVersion ≠ 6/9 → explicit unsupported error
  │   ├── lockfile/scriptentries.go ScriptEntries(dir, manager): script-approval dirs +
  │                               binding integrity — npm keys, pnpm .pnpm real dirs;
  │                               yarn → ErrYarnScripts (deferred); ValidPath grammar

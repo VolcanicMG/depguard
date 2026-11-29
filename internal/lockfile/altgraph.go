@@ -9,8 +9,8 @@ package lockfile
 //	yarn classic:      roots = package.json; edges = <entry>.dependencies (`child "range"`)
 //	yarn berry:        roots = workspace entries + package.json; edges = `child: "npm:range"`
 //
-// pnpm v5 (lockfileVersion 5.x) keys and maps are shaped differently and are
-// refused with an explicit error, never parsed into an empty graph.
+// Only lockfileVersion 6.x and 9.x are read: v5 (pnpm 7) and anything unknown
+// are refused with an explicit error, never parsed into an empty graph.
 
 import (
 	"encoding/json"
@@ -83,8 +83,8 @@ func pnpmGraph(raw []byte) (*Graph, error) {
 	if err != nil {
 		return nil, err
 	}
-	if major < 6 {
-		return nil, fmt.Errorf("unsupported pnpm-lock.yaml lockfileVersion %d: guard why reads v6+ (pnpm 8 or newer) — regenerate the lockfile with a current pnpm", major)
+	if major != 6 && major != 9 {
+		return nil, fmt.Errorf("unsupported pnpm-lock.yaml lockfileVersion %d: guard why reads v6 (pnpm 8) and v9 (pnpm 9/10) — regenerate the lockfile with a current pnpm", major)
 	}
 	g := newGraph()
 	section, pkg, depMap := "", "", ""
@@ -102,7 +102,7 @@ func pnpmGraph(raw []byte) (*Graph, error) {
 		key, rest := mapKey(t)
 		switch section {
 		case "dependencies", "devDependencies", "optionalDependencies": // v6 single-project roots
-			if ind == 2 {
+			if ind == 2 && validPnpmName(key) {
 				g.Roots[key] = true
 			}
 		case "importers":
@@ -110,7 +110,7 @@ func pnpmGraph(raw []byte) (*Graph, error) {
 			case 4:
 				depMap = key
 			case 6:
-				if depMaps[depMap] {
+				if depMaps[depMap] && validPnpmName(key) {
 					g.Roots[key] = true
 				}
 			}
@@ -127,8 +127,8 @@ func pnpmGraph(raw []byte) (*Graph, error) {
 			case 4:
 				depMap = key
 			case 6:
-				if pkg != "" && depMaps[depMap] {
-					g.addEdge(pkg, pnpmDepName(key, rest))
+				if dep := pnpmDepName(key, rest); pkg != "" && depMaps[depMap] && validPnpmName(dep) {
+					g.addEdge(pkg, dep)
 				}
 			}
 		}
@@ -141,6 +141,8 @@ func pnpmGraph(raw []byte) (*Graph, error) {
 
 // pnpmDepName resolves an alias: `alias: real@1.0.0` (v9) or `/real@1.0.0`
 // (v6) names the package actually installed; a plain version keeps the key.
+// Peer suffixes nest ("1.0.0(a@1(b@2))"); splitPnpmKey cuts at the FIRST '(',
+// so the depth never matters.
 func pnpmDepName(key, val string) string {
 	val = strings.Trim(val, `'"`)
 	if val == "" || (val[0] >= '0' && val[0] <= '9') {
