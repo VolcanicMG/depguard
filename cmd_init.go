@@ -111,8 +111,8 @@ func detectManager(dir string) string {
 		return "pnpm"
 	case has("yarn.lock"):
 		return "yarn"
-	case !has("package-lock.json") && has("requirements.txt"):
-		return "pip"
+	case !has("package-lock.json") && !has("npm-shrinkwrap.json") && has("requirements.txt"):
+		return "pip" // npm-shrinkwrap.json is an npm lockfile too (H-1)
 	}
 	return "npm"
 }
