@@ -1,0 +1,17 @@
+lockfileVersion: 5.4
+
+specifiers:
+  app-a: ^1.0.0
+
+dependencies:
+  app-a: 1.0.0
+
+packages:
+
+  /app-a/1.0.0:
+    resolution: {integrity: sha512-AAAA}
+    dependencies:
+      qs: 6.11.0
+
+  /qs/6.11.0:
+    resolution: {integrity: sha512-QQQQ}

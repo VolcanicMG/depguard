@@ -1,0 +1,61 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+
+importers:
+
+  .:
+    dependencies:
+      app-a:
+        specifier: ^1.0.0
+        version: 1.0.0
+
+  packages/web:
+    dependencies:
+      web-dep:
+        specifier: ^2.0.0
+        version: 2.0.0(peer-x@1.0.0)
+
+packages:
+
+  app-a@1.0.0:
+    resolution: {integrity: sha512-AAAA}
+
+  mid@1.0.0:
+    resolution: {integrity: sha512-MMMM}
+
+  qs@6.11.0:
+    resolution: {integrity: sha512-QQQQ}
+
+  peer-x@1.0.0:
+    resolution: {integrity: sha512-PPPP}
+
+  web-dep@2.0.0:
+    resolution: {integrity: sha512-WWWW}
+    peerDependencies:
+      peer-x: ^1.0.0
+
+  orphan@1.0.0:
+    resolution: {integrity: sha512-OOOO}
+
+snapshots:
+
+  app-a@1.0.0:
+    dependencies:
+      mid: 1.0.0
+
+  mid@1.0.0:
+    dependencies:
+      qs: 6.11.0
+
+  qs@6.11.0: {}
+
+  peer-x@1.0.0: {}
+
+  web-dep@2.0.0(peer-x@1.0.0):
+    dependencies:
+      peer-x: 1.0.0
+      qs: 6.11.0
+
+  orphan@1.0.0: {}
