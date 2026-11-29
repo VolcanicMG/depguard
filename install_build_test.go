@@ -16,6 +16,8 @@ func TestDetectManager(t *testing.T) {
 		{"requirements.txt", "pip"},
 		{"requirements.txt,package-lock.json", "npm"}, // node lockfile wins
 		{"requirements.txt,yarn.lock", "yarn"},
+		{"npm-shrinkwrap.json", "npm"},
+		{"requirements.txt,npm-shrinkwrap.json", "npm"}, // shrinkwrap is an npm lockfile
 	}
 	for _, c := range cases {
 		dir := t.TempDir()

@@ -300,7 +300,7 @@ Only packages with an **approved** install script ever enter the box. It is both
      --network none \          # no phone line (or sinkhole mode, below)
      --read-only \             # can't modify the image
      --tmpfs /tmp \            # scratch only
-     -v ./node_modules/pkg:/work:rw \   # ONLY this package dir
+     --mount type=bind,source=./node_modules/pkg,target=/work \   # ONLY this package dir
      -w /work \
      --cap-drop ALL \          # no special powers
      --user <non-root> \       # os.Getuid(), not root
@@ -309,6 +309,29 @@ Only packages with an **approved** install script ever enter the box. It is both
                                # lifecycle scripts (not `npm rebuild`). Real flags
                                # (seccomp, ro node_modules mount, etc.) in §11a–§11b.
 ```
+
+**Which directory is writable is itself attacker-influenced** — it comes from a
+lockfile key. So before anything reads, prompts about or runs a package, the path
+must match the package-path grammar `(<seg>/)*node_modules/<npm-name>` (npm
+workspace keys like `packages/x/node_modules/y` included; no `.`, `..`, empty
+segment, `\`, `:` or `,`), and every component under the project root is
+`Lstat`'d — **no symlink anywhere** (`lockfile.ValidPath` + `box.PkgDir`; also
+enforced for uncontained runs). Mounts are passed as `--mount type=bind,…`, never a
+`-v src:dst:mode` string a `:` in a path could rewrite. The package's own nested
+`node_modules` is bound **read-only** over its rw mount (a symlinked one is refused):
+entries run parent-first, so otherwise a parent's script could swap a nested
+dependency's dir for a symlink to a host path before that dependency's run mounts
+it, or rewrite the dependency's install script. Which entry dirs exist is recorded
+BEFORE the first script runs: a dir that appears later (an earlier script planting
+an optional dependency the install never unpacked) is refused, so it can't inherit
+that dependency's approval. And the box never
+writes the original files: they're moved aside as the restore copy and the script
+runs on a **fresh copy** (new inodes, permission bits kept, symlinks recreated —
+never followed), on every run, so a pnpm package's hardlinks into the global store
+can't carry a write out to every other project. A pnpm layout that puts package
+dirs anywhere but `node_modules/.pnpm` (custom `virtualStoreDir`, the global virtual
+store, `nodeLinker: hoisted|pnp`) fails closed: no scripts run, and guard says why. Restore renames the original
+back into that same real directory.
 
 **Watched, not blindly blocked** — run instrumented so we see *intent*:
 
@@ -762,9 +785,17 @@ agents.
                                     entries stay OUT of the integrity gates
                                     rather than being claimed as verified;
                                     check spans all
-                                    three managers. As of v0.8.0 `guard install`
+                                    three managers (npm-shrinkwrap.json counts:
+                                    npm installs it over package-lock.json, and
+                                    is read like one). Two node lockfiles at once
+                                    FAIL CLOSED ("ambiguous lockfiles", in
+                                    install, ci and check — every ref): install
+                                    picks one by manager, the gates read another,
+                                    so a benign package-lock.json could vouch for
+                                    a poisoned pnpm-lock.yaml. As of v0.8.0 `guard install`
                                     PROXIES all three too (§11e); boxed script
-                                    approval stays npm-only.
+                                    approval covers npm and pnpm (v1.4.0); yarn
+                                    (classic + Berry) is deferred.
    → io_uring/seccomp               box runs under a seccomp profile blocking
                                     io_uring_* (else network I/O is invisible to
                                     strace) + the kernel keyring (keyctl/add_key/
@@ -1072,15 +1103,38 @@ Five capabilities added in one pass:
      absent rather than passing silently.
 
  GUARD WHY (internal/lockfile graph, guard why <pkg>)
-   → reconstructs the npm lockfile's parent->child graph and prints the path(s)
+   → reconstructs the lockfile's parent->child graph and prints the path(s)
      from a direct dependency down to a transitive one — triage for "what pulled
-     this in?". npm-only (pnpm/yarn carry no graph we parse zero-dep).
+     this in?". The shortest path through each direct dep is shown first; the
+     search is budgeted per edge, and a hostile/dense graph ends in an explicit
+     "search limit hit — partial" (never a false "orphaned"). v1.4.0: all node formats — package-lock, pnpm v6 + v9 (edges
+     from v9's snapshots:), yarn classic (roots from package.json) and berry
+     (roots from its workspace entries). Only pnpm lockfileVersion 6.x and 9.x
+     are read; v5 or anything unknown is refused with an explicit "unsupported
+     lockfileVersion" error, never an empty graph.
 
  pnpm/yarn INSTALL PROXYING (buildInstall / detectManager)
    → guard install now detects the manager from the lockfile and routes npm,
      pnpm, AND yarn through the same ephemeral cooldown proxy (registry override
      by flag for npm/pnpm, by env for yarn berry). Closes the loudest §11d gap.
-     Boxed script approval stays npm-only (it enumerates from package-lock.json).
+     Scripts off: --ignore-scripts for npm/pnpm/yarn classic; yarn Berry (no
+     such flag — it rejects it) gets YARN_ENABLE_SCRIPTS=false in the env, and
+     its ci is `install --immutable`. Classic vs Berry is decided by the yarn
+     BINARY: `yarn --version` in the repo dir with YARN_IGNORE_PATH=1 — the
+     same context the install runs in (so corepack picks the same yarn), never
+     yarn.lock (an attacker writes it; a fake __metadata line on a classic yarn
+     would have dropped --ignore-scripts). Refuse on: unknown version, a
+     packageManager pin of the other dialect, a Berry lockfile under classic.
+     v1.4.0: boxed script approval for pnpm (real .pnpm/<name>@<ver> dirs,
+     respecting onlyBuiltDependencies — guard only narrows what pnpm would run:
+     keys are read exactly, unreadable build config runs nothing, and the pnpm
+     version is the one node_modules/.modules.yaml says actually ran).
+     An entry with no
+     integrity hash (any manager) never inherits an approval and a yes for it
+     is never saved; an unbound decision never overwrites a bound one. yarn: deferred, and
+     guard says so — classic because a node_modules walk can't prove which
+     lockfile entry a dir is (a bundled copy can impersonate one and inherit its
+     approval), Berry because it has no SRI hash to bind to.
 ```
 
 **v0.8.1 — feedback polish:** cooldown violations show an ETA ("clears cooldown in ~3d"); `guard check` prints a one-line rollup verdict (deps count + gating categories); the slow per-package network checks (provenance, maintainer) show `N/M` progress on a TTY; `guard status` lists the license + provenance gates and whether each is enabled; `guard init` prints numbered next steps. Output-only — no new commands, flags, or policy keys.

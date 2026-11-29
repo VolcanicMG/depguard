@@ -177,27 +177,31 @@ func pnpmNameVersion(name, version string) (string, string, bool) {
 	if i := strings.IndexByte(version, '_'); i >= 0 {
 		version = version[:i]
 	}
-	if version == "" || version[0] < '0' || version[0] > '9' || !validPnpmName(name) {
+	if version == "" || version[0] < '0' || version[0] > '9' || !validPnpmVersion(version) || !validPnpmName(name) {
 		return "", "", false
 	}
 	return name, version, true
 }
 
-// validPnpmName reports whether name is shaped like an npm package name: at most
-// one '/', and only as a scope separator. Without this a pnpm GIT dep key
-// ("github.com/user/repo/<sha>") whose sha happens to start with a digit parsed
-// as a registry package — marked FromRegistry with no hash, so the unhashed gate
-// blocked every commit in that repo.
-func validPnpmName(name string) bool {
-	if name == "" {
-		return false
+// validPnpmVersion keeps a version to semver's charset. Versions end up in
+// virtual-store paths, so "1/../../x" (digit-leading, nothing else checked)
+// must never parse.
+func validPnpmVersion(v string) bool {
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || strings.IndexByte(".+-_", c) >= 0) {
+			return false
+		}
 	}
-	i := strings.IndexByte(name, '/')
-	if i < 0 {
-		return true
-	}
-	return name[0] == '@' && i > 1 && !strings.Contains(name[i+1:], "/")
+	return true
 }
+
+// validPnpmName reports whether name is an npm package name (validNpmName:
+// "[@scope/]name" of [A-Za-z0-9._~-], no leading '.'). Without it a pnpm GIT
+// dep key ("github.com/user/repo/<sha>") whose sha happens to start with a
+// digit parsed as a registry package, and a ".." name would build a
+// virtual-store path that climbs out of node_modules.
+func validPnpmName(name string) bool { return validNpmName(name) }
 
 // parseYarn extracts installed packages from a yarn.lock — both dialects:
 //

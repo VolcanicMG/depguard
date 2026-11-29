@@ -9,14 +9,15 @@ import (
 	"depguard/internal/ui"
 )
 
-// ─── guard approve ───────────────────────────────────────────────────────────
+// ─── guard why ───────────────────────────────────────────────────────────────
 
 // cmdWhy explains why a package is present: it prints the dependency path(s)
 // from a direct dependency down to the named package — the first question when
 // `guard check` flags a transitive dep you don't recognize ("which of MY deps
 // dragged this in?"). The graph is name-level (versions are reported in the
-// header but not used for routing), and npm-only: pnpm/yarn lockfiles don't
-// carry a graph we parse zero-dep, so those users get a clear message.
+// header but not used for routing). It reads the lockfile of the manager
+// detectManager picks: package-lock.json, pnpm-lock.yaml (v6/v9; v5 is refused
+// explicitly) or yarn.lock (classic and berry).
 //
 // Accepts a bare name or "name@version" (the version is ignored for routing).
 // Without --all it caps output at whyMaxPaths to keep deep graphs readable.
@@ -43,13 +44,17 @@ func cmdWhy(args []string) error {
 	if err != nil {
 		return err
 	}
-	if detectManager(dir) == "pip" {
+	if err := lockfile.Ambiguous(dir); err != nil {
+		return err
+	}
+	mgr := detectManager(dir)
+	if mgr == "pip" {
 		fmt.Fprintln(os.Stderr, "guard why: not supported for requirements.txt (it records no dependency graph)")
 		os.Exit(2)
 	}
-	g, err := lockfile.BuildGraph(dir)
+	g, err := lockfile.BuildGraph(dir, mgr)
 	if os.IsNotExist(err) {
-		return fmt.Errorf("guard why needs an npm package-lock.json (pnpm/yarn dependency graphs aren't supported)")
+		return fmt.Errorf("guard why needs a lockfile (package-lock.json, pnpm-lock.yaml or yarn.lock) — run guard install first")
 	}
 	if err != nil {
 		return err
@@ -57,13 +62,13 @@ func cmdWhy(args []string) error {
 
 	versions := g.SortedVersions(target)
 	if len(versions) == 0 && !g.Roots[target] {
-		fmt.Printf("%s %s is not in the lockfile (not installed)\n", ui.Warn(), target)
+		fmt.Printf("%s %s is not in the lockfile (not installed)\n", ui.Warn(), printable(target))
 		return nil
 	}
 	if len(versions) > 0 {
-		fmt.Printf("%s %s @ %s\n", ui.OK(), target, strings.Join(versions, ", "))
+		fmt.Printf("%s %s @ %s\n", ui.OK(), printable(target), printable(strings.Join(versions, ", ")))
 	} else {
-		fmt.Printf("%s %s\n", ui.OK(), target)
+		fmt.Printf("%s %s\n", ui.OK(), printable(target))
 	}
 	if g.Roots[target] {
 		fmt.Printf("  %s direct dependency of this project\n", ui.Dim("•"))
@@ -72,23 +77,31 @@ func cmdWhy(args []string) error {
 	// Only multi-hop paths are interesting; the root-only path restates the
 	// "direct dependency" line above.
 	var shown [][]string
-	for _, p := range g.Paths(target, maxPaths) {
+	all, truncated := g.Paths(target, maxPaths)
+	for _, p := range all {
 		if len(p) > 1 {
 			shown = append(shown, p)
 		}
 	}
+	partial := func() {
+		if truncated {
+			fmt.Printf("  %s\n", ui.Dim("(search limit hit — partial results; the graph is unusually dense)"))
+		}
+	}
 	if len(shown) == 0 {
-		if !g.Roots[target] {
+		if !g.Roots[target] && !truncated {
 			fmt.Printf("  %s present but not reachable from any direct dependency (orphaned lockfile entry)\n", ui.Dim("•"))
 		}
+		partial()
 		return nil
 	}
 	fmt.Printf("  pulled in by:\n")
 	for _, p := range shown {
-		fmt.Println("    " + strings.Join(p, " › "))
+		fmt.Println("    " + printable(strings.Join(p, " › ")))
 	}
 	if maxPaths > 0 && len(shown) >= maxPaths {
 		fmt.Printf("  %s\n", ui.Dim(fmt.Sprintf("(showing first %d paths — run with --all for every path)", maxPaths)))
 	}
+	partial()
 	return nil
 }
