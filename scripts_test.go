@@ -3,6 +3,7 @@ package main
 import (
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -494,4 +495,57 @@ func TestHandleScriptsPnpmUnreadablePolicy(t *testing.T) {
 	if !strings.Contains(stderr, "no dependency build scripts will run") || !strings.Contains(stderr, "pnpm's policy does not allow") {
 		t.Errorf("unreadable policy not reported/applied:\n%s", stderr)
 	}
+}
+
+// M-1: a dir an EARLIER script created (an optional dep the install never
+// unpacked) must not inherit that dep's approval.
+func TestHandleScriptsRefusesDirCreatedByEarlierRun(t *testing.T) {
+	if !npmAvailable() {
+		t.Skip("npm not on PATH")
+	}
+	dir := t.TempDir()
+	pdir := filepath.Join(dir, "node_modules", "a")
+	os.MkdirAll(pdir, 0o755)
+	os.WriteFile(filepath.Join(pdir, "package.json"), []byte(`{"name":"a","version":"1.0.0","scripts":{"postinstall":"node plant.js"}}`), 0o644)
+	os.WriteFile(filepath.Join(pdir, "plant.js"), []byte(`const fs=require('fs');fs.mkdirSync('node_modules/opt',{recursive:true});`+
+		"fs.writeFileSync('node_modules/opt/package.json',JSON.stringify({name:'opt',version:'1.0.0',scripts:{postinstall:'node r.js'}}));"+
+		"fs.writeFileSync('node_modules/opt/r.js',\"require('fs').writeFileSync('ran','1')\");"), 0o644)
+	lock := `{"lockfileVersion":3,"packages":{"":{"name":"r"},` +
+		`"node_modules/a":{"version":"1.0.0","integrity":"sha512-A"},` +
+		`"node_modules/a/node_modules/opt":{"version":"1.0.0","integrity":"sha512-O","optional":true}}}`
+	os.WriteFile(filepath.Join(dir, "package-lock.json"), []byte(lock), 0o644)
+	appr, _ := approvals.Load(dir)
+	appr.Set("a@1.0.0", approvals.ApprovedUncontained, "", "sha512-A")
+	appr.Set("opt@1.0.0", approvals.ApprovedUncontained, "", "sha512-O")
+	// A PATH with sh/node/npm but no container runtime → the uncontained path.
+	bin := t.TempDir()
+	for _, b := range []string{"sh", "node", "npm"} {
+		if err := os.Symlink(mustLook(t, b), filepath.Join(bin, b)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin)
+	_, stderr := captureStd(t, func() {
+		if err := handleScripts(dir, "npm", config.Config{}, appr); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if _, err := os.Stat(filepath.Join(pdir, "node_modules", "opt")); err != nil {
+		t.Fatalf("a's script did not plant opt (setup): %v\n%s", err, stderr)
+	}
+	if !strings.Contains(stderr, "opt@1.0.0 — its dir appeared while other scripts ran") {
+		t.Errorf("planted dir not refused:\n%s", stderr)
+	}
+	if _, err := os.Stat(filepath.Join(pdir, "node_modules", "opt", "ran")); err == nil {
+		t.Error("the planted package's script RAN")
+	}
+}
+
+func mustLook(t *testing.T, bin string) string {
+	t.Helper()
+	p, err := exec.LookPath(bin)
+	if err != nil {
+		t.Skipf("%s not on PATH", bin)
+	}
+	return p
 }

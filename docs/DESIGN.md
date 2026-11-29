@@ -321,7 +321,10 @@ enforced for uncontained runs). Mounts are passed as `--mount type=bind,…`, ne
 `node_modules` is bound **read-only** over its rw mount (a symlinked one is refused):
 entries run parent-first, so otherwise a parent's script could swap a nested
 dependency's dir for a symlink to a host path before that dependency's run mounts
-it, or rewrite the dependency's install script. And the box never
+it, or rewrite the dependency's install script. Which entry dirs exist is recorded
+BEFORE the first script runs: a dir that appears later (an earlier script planting
+an optional dependency the install never unpacked) is refused, so it can't inherit
+that dependency's approval. And the box never
 writes the original files: they're moved aside as the restore copy and the script
 runs on a **fresh copy** (new inodes, permission bits kept, symlinks recreated —
 never followed), on every run, so a pnpm package's hardlinks into the global store

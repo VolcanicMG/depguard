@@ -37,6 +37,15 @@ func handleScripts(dir, manager string, cfg config.Config, appr *approvals.File)
 		return err
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
+	// Which entry dirs the INSTALL put down, recorded before any script runs:
+	// an earlier script can create node_modules/a/node_modules/<optional dep>
+	// that was never unpacked, and must not then inherit that dep's approval.
+	unpacked := map[string]bool{}
+	for _, e := range entries {
+		if _, err := os.Lstat(filepath.Join(dir, e.Path)); err == nil {
+			unpacked[e.Path] = true
+		}
+	}
 	var allowBuild func(string) bool
 	if manager == "pnpm" {
 		var problem string
@@ -62,6 +71,12 @@ func handleScripts(dir, manager string, cfg config.Config, appr *approvals.File)
 	for _, e := range entries {
 		// The path is a lockfile key (attacker-writable): it must name a real
 		// dir inside node_modules before anything reads, prompts about or runs it.
+		if !unpacked[e.Path] {
+			if _, err := os.Lstat(filepath.Join(dir, e.Path)); err == nil {
+				fmt.Fprintf(os.Stderr, "guard: %s — its dir appeared while other scripts ran (the install never unpacked it) — its scripts will not run\n", printable(e.Name+"@"+e.Version))
+			}
+			continue // not unpacked (optional dep for another platform, etc.)
+		}
 		pkgDir, err := box.PkgDir(dir, e.Path)
 		if err != nil {
 			if !os.IsNotExist(err) {
