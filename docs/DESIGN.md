@@ -1044,7 +1044,8 @@ Five capabilities added in one pass:
      v1.4.0: boxed script approval for pnpm (real .pnpm/<name>@<ver> dirs,
      respecting onlyBuiltDependencies — guard only narrows what pnpm would run)
      and yarn classic (node_modules walk bound to yarn.lock). An entry with no
-     integrity hash never inherits an approval (fail closed). yarn Berry: deferred
+     integrity hash (any manager) never inherits an approval and a yes for it
+     is never saved; an unbound decision never overwrites a bound one. yarn Berry: deferred
      (no SRI hash to bind to), and guard says so.
 ```
 

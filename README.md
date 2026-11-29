@@ -427,8 +427,10 @@ others leave.
   (manager auto-detected from the lockfile). **Boxed lifecycle-script approval**
   covers npm, pnpm (only what pnpm's own `onlyBuiltDependencies` policy would build)
   and yarn classic; under **yarn Berry** scripts stay disabled (`--ignore-scripts`)
-  and guard says so. A pnpm/yarn entry with no integrity hash re-prompts every time
-  — there's nothing to bind an approval to. The project's own root scripts are
+  and guard says so. An entry with no integrity hash (any manager: bundled, git,
+  `file:`) re-prompts every time and a yes for it is never saved — there's nothing to
+  bind it to, and an unbound approval would match any bytes. An unbound decision
+  never overwrites a bound one. The project's own root scripts are
   replayed only under npm.
 - **How much of each lockfile is checked.** npm (`package-lock.json`) gets
   everything. pnpm (`pnpm-lock.yaml`, v5/pnpm-7 and v6+/pnpm-8 key shapes) gets

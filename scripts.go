@@ -93,7 +93,7 @@ func handleScripts(dir, manager string, cfg config.Config, appr *approvals.File)
 			fmt.Fprintf(os.Stderr, "guard: approval for %s was for a different tarball (integrity changed) — re-review\n", key)
 			known = false
 		}
-		if known && manager != "npm" && e.Integrity == "" && entry.Decision != approvals.Denied {
+		if known && e.Integrity == "" && entry.Decision != approvals.Denied {
 			// Nothing to bind the yes to: it could be about any bytes (fail closed).
 			fmt.Fprintf(os.Stderr, "guard: %s has no integrity hash in the lockfile — its approval can't be trusted, re-review\n", key)
 			known = false
@@ -118,9 +118,13 @@ func handleScripts(dir, manager string, cfg config.Config, appr *approvals.File)
 				newCaps = priorCapabilityDiff(cfg, e.Name, e.Version, rep)
 			}
 			decision := promptApproval(key, rep, runtime, cfg, newCaps, false)
-			appr.Set(key, decision, "", e.Integrity)
-			if err := appr.Save(dir); err != nil {
-				return err
+			if e.Integrity == "" && decision != approvals.Denied {
+				// An unbound yes would be a wildcard for any bytes: this run only.
+				fmt.Fprintf(os.Stderr, "guard: %s has no integrity hash — approved for THIS run only (not saved)\n", key)
+			} else if appr.Set(key, decision, "", e.Integrity) {
+				if err := appr.Save(dir); err != nil {
+					return err
+				}
 			}
 			entry = approvals.Entry{Decision: decision}
 			if decision == approvals.Denied {

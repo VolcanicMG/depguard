@@ -396,3 +396,20 @@ func TestHandleScriptsSkipsNestedTurnedSymlink(t *testing.T) {
 		t.Errorf("symlinked nested dep not refused:\n%s", stderr)
 	}
 }
+
+// S3: a hashless npm entry (bundled/git/file) never inherits an approval, and
+// a yes for it is not saved — it would match any tarball forever.
+func TestHandleScriptsNpmHashlessFailsClosed(t *testing.T) {
+	t.Setenv("PATH", "")
+	dir := npmScriptProject(t, "nohash", "")
+	appr, _ := approvals.Load(dir)
+	appr.Set("nohash@1.0.0", approvals.ApprovedUncontained, "", "")
+	_, stderr := captureStd(t, func() {
+		if err := handleScripts(dir, "npm", config.Config{}, appr); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if !strings.Contains(stderr, "nohash@1.0.0 has no integrity hash") || !strings.Contains(stderr, "no one was here to approve") {
+		t.Errorf("hashless npm approval was trusted:\n%s", stderr)
+	}
+}

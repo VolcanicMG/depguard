@@ -98,3 +98,23 @@ func TestBindOnlyFillsAnEmptyBinding(t *testing.T) {
 		t.Error("Bind reported a change for an empty hash or an unknown key")
 	}
 }
+
+// S3: an unbound decision must never erase a bound one.
+func TestSetUnboundNeverReplacesBound(t *testing.T) {
+	f := &File{Schema: 1, Packages: map[string]Entry{}}
+	f.Set("esbuild@1.0.0", ApprovedBoxed, "", "sha512-REAL")
+	if f.Set("esbuild@1.0.0", ApprovedUncontained, "", "") {
+		t.Error("an unbound Set reported success over a bound entry")
+	}
+	if e, _ := f.Get("esbuild@1.0.0"); e.Integrity != "sha512-REAL" || e.Decision != ApprovedBoxed {
+		t.Errorf("bound entry was overwritten: %+v", e)
+	}
+	// Re-binding to new bytes (a real re-review) is still allowed.
+	if !f.Set("esbuild@1.0.0", Denied, "", "sha512-NEW") {
+		t.Error("a bound Set was refused")
+	}
+	// An unbound decision with nothing bound yet is recorded (guard approve ahead of install).
+	if !f.Set("later@1.0.0", ApprovedBoxed, "", "") {
+		t.Error("pre-approval with no existing entry was refused")
+	}
+}
