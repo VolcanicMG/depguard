@@ -259,3 +259,32 @@ func TestPathsPhase1Linear(t *testing.T) {
 		t.Errorf("3000 roots x 3000 chain --all took %v", d)
 	}
 }
+
+// NEW-3: a 2000-step shortest path whose every node fans out to 500 children,
+// shared by 300 roots, --all: the hop cache keeps phase 1 linear.
+func TestPathsHopCacheFanout(t *testing.T) {
+	g := newGraph()
+	prev := "p0000"
+	for i := 1; i < 2000; i++ {
+		n := fmt.Sprintf("p%04d", i)
+		g.addEdge(prev, n)
+		for j := 0; j < 499; j++ {
+			g.addEdge(prev, fmt.Sprintf("leaf%04d_%03d", i, j)) // dead ends: can't reach target
+		}
+		prev = n
+	}
+	g.addEdge(prev, "target")
+	for i := 0; i < 300; i++ {
+		r := fmt.Sprintf("r%03d", i)
+		g.Roots[r] = true
+		g.addEdge(r, "p0000")
+	}
+	start := time.Now()
+	p, _ := g.Paths("target", 0)
+	if len(p) != 300 || len(p[0]) != 2002 {
+		t.Errorf("%d paths, first len %d; want 300 of 2002", len(p), len(p[0]))
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("fan-out 500 x 2000 x 300 roots took %v", d)
+	}
+}

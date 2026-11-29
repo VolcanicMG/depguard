@@ -160,6 +160,20 @@ func (g *Graph) Paths(target string, maxPaths int) (paths [][]string, truncated 
 		}
 	}
 	reaches := func(n string) bool { _, ok := dist[n]; return ok }
+	// Each node's next hop toward target (smallest name one step closer),
+	// cached in one O(V+E) pass so a walk never rescans a node's fan-out.
+	hop := map[string]string{}
+	for from, tos := range g.Edges {
+		d, ok := dist[from]
+		if !ok {
+			continue
+		}
+		for to := range tos {
+			if dt, ok := dist[to]; ok && dt == d-1 && (hop[from] == "" || to < hop[from]) {
+				hop[from] = to
+			}
+		}
+	}
 	roots := make([]string, 0, len(g.Roots))
 	for r := range g.Roots {
 		if reaches(r) {
@@ -186,24 +200,17 @@ func (g *Graph) Paths(target string, maxPaths int) (paths [][]string, truncated 
 	}
 	full := func() bool { return maxPaths > 0 && len(paths) >= maxPaths }
 
-	// Phase 1: the shortest path through each root — a greedy walk down the
-	// distance field (each step to the smallest-named child one hop closer),
-	// so it costs the path length times the fan-out, never a search.
+	// Phase 1: the shortest path through each root — follow the cached hops,
+	// so it costs exactly the path length, never a search.
 	first := map[string]string{}
 	for _, root := range roots {
 		if full() {
 			return paths, false
 		}
-		p := []string{root}
-		for cur := root; cur != target; {
-			next := ""
-			for k := range g.Edges[cur] {
-				if d, ok := dist[k]; ok && d == dist[cur]-1 && (next == "" || k < next) {
-					next = k
-				}
-			}
-			p = append(p, next)
-			cur = next
+		p := make([]string, 1, dist[root]+1)
+		p[0] = root
+		for cur := root; cur != target; cur = hop[cur] {
+			p = append(p, hop[cur])
 		}
 		paths = append(paths, p)
 		first[root] = strings.Join(p, "\x00")
