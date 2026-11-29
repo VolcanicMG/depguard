@@ -209,3 +209,53 @@ func TestPathsCliqueFast(t *testing.T) {
 		t.Errorf("200-clique took %v", d)
 	}
 }
+
+// N2: phase 1 is one reverse BFS + a greedy walk per root, so even a
+// 1000-clique shows a path at once, and 3000 roots over a 3000-long chain
+// with --all finishes fast (each shortest path is appended, never prepended).
+func TestPathsPhase1Linear(t *testing.T) {
+	g := newGraph()
+	g.Roots["R"] = true
+	var nodes []string
+	for i := 0; i < 1000; i++ {
+		nodes = append(nodes, fmt.Sprintf("k%04d", i))
+	}
+	for _, a := range nodes {
+		g.addEdge("R", a)
+		for _, b := range nodes {
+			if a != b {
+				g.addEdge(a, b)
+			}
+		}
+	}
+	g.addEdge("k0999", "target")
+	start := time.Now()
+	if p, _ := g.Paths("target", 20); len(p) == 0 || strings.Join(p[0], "›") != "R›k0999›target" {
+		t.Errorf("1000-clique first path = %v", p[:min(1, len(p))])
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("1000-clique took %v", d)
+	}
+
+	g = newGraph()
+	prev := "c0000"
+	for i := 1; i < 3000; i++ {
+		n := fmt.Sprintf("c%04d", i)
+		g.addEdge(prev, n)
+		prev = n
+	}
+	g.addEdge(prev, "end")
+	for i := 0; i < 3000; i++ {
+		r := fmt.Sprintf("r%04d", i)
+		g.Roots[r] = true
+		g.addEdge(r, "c0000")
+	}
+	start = time.Now()
+	p, _ := g.Paths("end", 0)
+	if len(p) != 3000 || len(p[0]) != 3002 {
+		t.Errorf("chain: %d paths, first len %d; want 3000 of 3002", len(p), len(p[0]))
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Errorf("3000 roots x 3000 chain --all took %v", d)
+	}
+}

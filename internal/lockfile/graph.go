@@ -134,13 +134,13 @@ var pathBudget = 1_000_000
 // Paths returns dependency paths from a direct (root) dependency down to
 // target, each path a name slice like ["express", "body-parser", "qs"].
 //
-// The SHORTEST path through every root comes first (one breadth-first search
-// per root with parent pointers, roots in sorted order), then further paths
-// (depth-first, each root's shortest first). maxPaths caps the result (0 = no
-// cap). Only nodes that can reach target are ever walked (a reverse pass
-// first), and every edge scanned is charged to pathBudget; truncated reports
-// that the budget ran out, so an empty result then means "unknown", not
-// "unreachable".
+// The SHORTEST path through every root comes first, roots in sorted order:
+// one reverse BFS from the target gives every node its distance (O(V+E)),
+// then each root walks greedily down that field — no per-root search, no
+// budget. Further paths follow (depth-first, each root's shortest first),
+// and only those charge pathBudget per edge scanned; truncated reports that
+// it ran out, so the extra paths are incomplete. maxPaths caps the result
+// (0 = no cap). Nodes that can't reach target are never walked.
 func (g *Graph) Paths(target string, maxPaths int) (paths [][]string, truncated bool) {
 	rev := map[string][]string{}
 	for from, tos := range g.Edges {
@@ -148,18 +148,21 @@ func (g *Graph) Paths(target string, maxPaths int) (paths [][]string, truncated 
 			rev[to] = append(rev[to], from)
 		}
 	}
-	reaches := map[string]bool{target: true}
+	// One reverse BFS from the target: dist[n] = hops from n to target; a node
+	// with no dist can't reach it and is never walked. O(V+E), unbudgeted.
+	dist := map[string]int{target: 0}
 	for q := []string{target}; len(q) > 0; q = q[1:] {
 		for _, p := range rev[q[0]] {
-			if !reaches[p] {
-				reaches[p] = true
+			if _, ok := dist[p]; !ok {
+				dist[p] = dist[q[0]] + 1
 				q = append(q, p)
 			}
 		}
 	}
+	reaches := func(n string) bool { _, ok := dist[n]; return ok }
 	roots := make([]string, 0, len(g.Roots))
 	for r := range g.Roots {
-		if reaches[r] {
+		if reaches(r) {
 			roots = append(roots, r)
 		}
 	}
@@ -167,14 +170,14 @@ func (g *Graph) Paths(target string, maxPaths int) (paths [][]string, truncated 
 
 	budget := pathBudget
 	// kids lists n's children that can reach target, sorted, charging every
-	// edge scanned; ok=false once the budget is gone.
+	// edge scanned (phase 2 only); ok=false once the budget is gone.
 	kids := func(n string) (out []string, ok bool) {
 		for k := range g.Edges[n] {
 			if budget--; budget < 0 {
 				truncated = true
 				return nil, false
 			}
-			if reaches[k] {
+			if reaches(k) {
 				out = append(out, k)
 			}
 		}
@@ -183,76 +186,68 @@ func (g *Graph) Paths(target string, maxPaths int) (paths [][]string, truncated 
 	}
 	full := func() bool { return maxPaths > 0 && len(paths) >= maxPaths }
 
-	// Phase 1: the shortest path through each root.
+	// Phase 1: the shortest path through each root — a greedy walk down the
+	// distance field (each step to the smallest-named child one hop closer),
+	// so it costs the path length times the fan-out, never a search.
 	first := map[string]string{}
 	for _, root := range roots {
-		if full() || truncated {
-			return paths, truncated
+		if full() {
+			return paths, false
 		}
-		if root == target {
-			paths = append(paths, []string{root})
-			continue
-		}
-		parent := map[string]string{root: ""}
-		found := false
-		for q := []string{root}; len(q) > 0 && !found; q = q[1:] {
-			ks, ok := kids(q[0])
-			if !ok {
-				return paths, true
-			}
-			for _, k := range ks {
-				if _, seen := parent[k]; seen {
-					continue
+		p := []string{root}
+		for cur := root; cur != target; {
+			next := ""
+			for k := range g.Edges[cur] {
+				if d, ok := dist[k]; ok && d == dist[cur]-1 && (next == "" || k < next) {
+					next = k
 				}
-				parent[k] = q[0]
-				if k == target {
-					found = true
-					break
-				}
-				q = append(q, k)
 			}
-		}
-		var p []string
-		for n := target; n != ""; n = parent[n] {
-			p = append([]string{n}, p...)
+			p = append(p, next)
+			cur = next
 		}
 		paths = append(paths, p)
 		first[root] = strings.Join(p, "\x00")
 	}
 
-	// Phase 2: further paths, depth-first (each step heads toward target).
+	// Phase 2: further paths, depth-first (each step heads toward target). One
+	// shared stack + on-path set: a step is O(1); only an emitted path is copied.
 	for _, root := range roots {
 		if root == target {
 			continue
 		}
 		from := len(paths)
-		var walk func(path []string) bool // true = stop everything
-		walk = func(path []string) bool {
-			ks, ok := kids(path[len(path)-1])
+		stack := []string{root}
+		onPath := map[string]bool{root: true}
+		var walk func() bool // true = stop everything
+		walk = func() bool {
+			ks, ok := kids(stack[len(stack)-1])
 			if !ok {
 				return true
 			}
 			for _, k := range ks {
-				if inPath(path, k) { // cycle guard
+				if onPath[k] { // cycle guard
 					continue
 				}
-				next := append(append([]string{}, path...), k)
-				if k != target {
-					if walk(next) {
+				if k == target {
+					next := append(append(make([]string, 0, len(stack)+1), stack...), k)
+					if strings.Join(next, "\x00") == first[root] {
+						continue // already shown in phase 1
+					}
+					if paths = append(paths, next); full() {
 						return true
 					}
 					continue
 				}
-				if strings.Join(next, "\x00") == first[root] {
-					continue // already shown in phase 1
-				}
-				if paths = append(paths, next); full() {
+				stack, onPath[k] = append(stack, k), true
+				stop := walk()
+				stack, onPath[k] = stack[:len(stack)-1], false
+				if stop {
 					return true
 				}
 			}
 			return false
 		}
-		stop := full() || walk([]string{root})
+		stop := full() || walk()
 		extra := paths[from:]
 		sort.SliceStable(extra, func(i, j int) bool { return len(extra[i]) < len(extra[j]) })
 		if stop {
@@ -260,16 +255,6 @@ func (g *Graph) Paths(target string, maxPaths int) (paths [][]string, truncated 
 		}
 	}
 	return paths, truncated
-}
-
-// inPath reports whether name already appears in path (cycle guard).
-func inPath(path []string, name string) bool {
-	for _, p := range path {
-		if p == name {
-			return true
-		}
-	}
-	return false
 }
 
 // SortedVersions returns the installed versions of name, sorted, or nil.
