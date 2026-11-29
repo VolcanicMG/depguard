@@ -73,6 +73,9 @@ type Report struct {
 	Unused       []Finding `json:"unused"`
 	Used         []Use     `json:"used"`
 	Skipped      Skipped   `json:"skipped"`
+	// Set only when a caller (the MCP tool) trims the lists to bound its output.
+	UnusedTruncated int `json:"unused_truncated,omitempty"`
+	UsedTruncated   int `json:"used_truncated,omitempty"`
 }
 
 // ErrNoPackageJSON means dir has no (readable, regular) package.json.
@@ -116,6 +119,9 @@ func analyzeWith(dir string) (*analyzer, error) {
 		return nil, err
 	}
 	raw, err := a.read(filepath.Join(dir, "package.json"))
+	if raw == nil && err == nil && a.rep.Skipped.TooLarge > 0 {
+		return nil, fmt.Errorf("package.json is over the %d-byte read cap", maxFileBytes)
+	}
 	if err != nil || raw == nil {
 		return nil, ErrNoPackageJSON
 	}

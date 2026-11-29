@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -113,5 +114,43 @@ func TestMCPFindUnused(t *testing.T) {
 	params, _ = json.Marshal(map[string]any{"name": "find_unused_dependencies", "arguments": map[string]string{}})
 	if callTool(params)["isError"] != true {
 		t.Error("missing dir accepted")
+	}
+}
+
+// Review #4: MCP output is bounded however many deps a package.json declares.
+func TestMCPUnusedBounded(t *testing.T) {
+	dir := t.TempDir()
+	var deps, src strings.Builder
+	for i := 0; i < 50000; i++ {
+		if i > 0 {
+			deps.WriteString(",")
+		}
+		fmt.Fprintf(&deps, `"d%d":"1"`, i)
+		if i%2 == 0 {
+			fmt.Fprintf(&src, "require(\"d%d\");\n", i)
+		}
+	}
+	os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"dependencies":{`+deps.String()+`}}`), 0o644)
+	os.WriteFile(filepath.Join(dir, "a.js"), []byte(src.String()), 0o644)
+	params, _ := json.Marshal(map[string]any{"name": "find_unused_dependencies", "arguments": map[string]string{"dir": dir}})
+	res := callTool(params)
+	text := res["content"].([]map[string]any)[0]["text"].(string)
+	if len(text) > mcpUnusedMaxBytes || res["isError"] != false {
+		t.Fatalf("text = %d bytes, isError=%v: %.200s", len(text), res["isError"], text)
+	}
+	if !strings.Contains(text, `"used_truncated"`) || !strings.Contains(text, `"unused_truncated"`) {
+		t.Error("truncation counts missing")
+	}
+}
+
+// Review #5: the MCP dir must be an absolute directory.
+func TestMCPUnusedDirValidation(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "f")
+	os.WriteFile(file, []byte("x"), 0o644)
+	for _, d := range []string{"relative/dir", ".", file, "/no/such/dir/x"} {
+		params, _ := json.Marshal(map[string]any{"name": "find_unused_dependencies", "arguments": map[string]string{"dir": d}})
+		if callTool(params)["isError"] != true {
+			t.Errorf("dir %q accepted", d)
+		}
 	}
 }

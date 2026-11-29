@@ -66,6 +66,40 @@ func analyzeUnused(dir string) (*UnusedReport, error) {
 	return &UnusedReport{*r}, nil
 }
 
+// mcpUnusedMaxBytes bounds find_unused_dependencies output (a hostile
+// package.json can declare any number of deps with any length of name).
+const mcpUnusedMaxBytes = 256 << 10
+
+// unusedForMCP is the find_unused_dependencies body: an absolute, real (not
+// symlinked) directory in, a report trimmed to fit mcpUnusedMaxBytes out.
+func unusedForMCP(dir string) (*UnusedReport, error) {
+	if !filepath.IsAbs(dir) {
+		return nil, fmt.Errorf("dir must be an absolute path")
+	}
+	if fi, err := os.Lstat(dir); err != nil {
+		return nil, fmt.Errorf("dir does not exist or is unreadable")
+	} else if !fi.IsDir() {
+		return nil, fmt.Errorf("dir is not a directory")
+	}
+	rep, err := analyzeUnused(dir)
+	if err != nil {
+		return nil, err
+	}
+	keepUsed, keepUnused := 200, len(rep.Unused)
+	for {
+		out := *rep
+		out.Used = rep.Used[:min(keepUsed, len(rep.Used))]
+		out.Unused = rep.Unused[:min(keepUnused, len(rep.Unused))]
+		out.UsedTruncated = len(rep.Used) - len(out.Used)
+		out.UnusedTruncated = len(rep.Unused) - len(out.Unused)
+		b, _ := json.MarshalIndent(out, "", "  ")
+		if len(b) <= mcpUnusedMaxBytes-1024 || (len(out.Used) == 0 && len(out.Unused) == 0) { // 1 KiB for the banner
+			return &out, nil
+		}
+		keepUsed, keepUnused = len(out.Used)/2, len(out.Unused)/2
+	}
+}
+
 // hasPackageJSON: the unused signal only applies to npm-family projects.
 func hasPackageJSON(dir string) bool {
 	fi, err := os.Lstat(filepath.Join(dir, "package.json"))

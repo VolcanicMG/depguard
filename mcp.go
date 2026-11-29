@@ -191,7 +191,7 @@ func callTool(params json.RawMessage) map[string]any {
 		if p.Arguments.Dir == "" {
 			return toolError("find_unused_dependencies requires 'dir'")
 		}
-		rep, err := analyzeUnused(p.Arguments.Dir)
+		rep, err := unusedForMCP(p.Arguments.Dir)
 		if err != nil {
 			return toolError(err.Error())
 		}
