@@ -1036,7 +1036,8 @@ Five capabilities added in one pass:
          canonical integer, body not JSON)            → DEGRADED (couldn't complete)
        no SCT / SCT from an unpinned CT log           → VERIFIED + note
      Several tlog entries: each pinned entry is judged alone, nothing
-     combines across entries. Any entry proving a mismatch → INVALID (a
+     combines across entries (a logId that doesn't decode counts as
+     unpinned and is skipped). Any entry proving a mismatch → INVALID (a
      bundle carrying a forged entry is tampered); else the first entry that
      fully verifies → VERIFIED; else DEGRADED / UNLOGGED as above.
      Checkpoint signature lines count only when they name the pinned log and
