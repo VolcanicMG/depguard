@@ -1,0 +1,547 @@
+// Package unused finds declared npm dependencies that nothing in the project
+// uses: no import/require in JS/TS sources, no bin run from a package.json
+// script, no mention in a tool config file. Report-only and offline.
+//
+// The walk treats the tree as hostile (it can be any dir an MCP client names):
+// it never follows a symlink (file or dir), reads regular files only, and is
+// bounded by per-file, file-count and total-byte caps.
+package unused
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+)
+
+// Caps on the walk; vars so tests can trip them cheaply.
+var (
+	maxFileBytes  int64 = 1 << 20  // a bigger file is skipped and counted
+	maxFiles            = 20000    // files read before the walk stops
+	maxTotalBytes int64 = 64 << 20 // bytes read before the walk stops
+	maxDepth            = 64
+)
+
+// skipDirs are never descended into: installed code, VCS data, build output.
+var skipDirs = map[string]bool{
+	"node_modules": true, ".git": true, ".hg": true, ".svn": true, "vendor": true,
+	"dist": true, "build": true, "out": true, "coverage": true, ".next": true,
+	".nuxt": true, ".svelte-kit": true, ".turbo": true, ".cache": true, ".output": true,
+}
+
+var srcExt = map[string]bool{
+	".js": true, ".mjs": true, ".cjs": true, ".jsx": true,
+	".ts": true, ".mts": true, ".cts": true, ".tsx": true,
+	".vue": true, ".svelte": true, ".astro": true,
+}
+
+// Finding is one declared dependency nothing uses.
+type Finding struct {
+	Name   string `json:"name"`
+	Kind   string `json:"kind"` // dependencies | devDependencies | optionalDependencies
+	Reason string `json:"reason"`
+}
+
+// Use is the first evidence that a declared dependency is used.
+type Use struct {
+	Name     string `json:"name"`
+	Evidence string `json:"evidence"`
+}
+
+// Skipped counts what the bounded walk refused to read.
+type Skipped struct {
+	TooLarge   int  `json:"too_large"`
+	Symlinks   int  `json:"symlinks"`
+	NotRegular int  `json:"not_regular"`
+	Unreadable int  `json:"unreadable"`
+	Truncated  bool `json:"truncated"` // file-count or byte cap hit: results are partial
+}
+
+// Report is the result of Analyze.
+type Report struct {
+	Declared     int       `json:"declared"`
+	FilesScanned int       `json:"files_scanned"`
+	Unused       []Finding `json:"unused"`
+	Used         []Use     `json:"used"`
+	Skipped      Skipped   `json:"skipped"`
+}
+
+// ErrNoPackageJSON means dir has no (readable, regular) package.json.
+var ErrNoPackageJSON = errors.New("no package.json")
+
+type manifest struct {
+	Dependencies         map[string]string `json:"dependencies"`
+	DevDependencies      map[string]string `json:"devDependencies"`
+	OptionalDependencies map[string]string `json:"optionalDependencies"`
+	Scripts              map[string]string `json:"scripts"`
+}
+
+type analyzer struct {
+	root, rootReal string
+	declared       map[string]string // name -> kind
+	used           map[string]string // declared name -> evidence
+	seen           map[string]string // any package name referenced -> evidence
+	builtinUsed    string            // evidence a node builtin was imported (for @types/node)
+	rep            *Report
+	bytes          int64
+}
+
+// Analyze reports the declared dependencies of the package.json in dir that
+// nothing in dir uses. It reads only inside dir and never touches the network.
+func Analyze(dir string) (*Report, error) {
+	a := &analyzer{root: dir, declared: map[string]string{}, used: map[string]string{}, seen: map[string]string{}, rep: &Report{}}
+	if r, err := filepath.EvalSymlinks(dir); err == nil {
+		a.rootReal = r
+	} else {
+		return nil, err
+	}
+	raw, err := a.read(filepath.Join(dir, "package.json"))
+	if err != nil || raw == nil {
+		return nil, ErrNoPackageJSON
+	}
+	var m manifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, fmt.Errorf("package.json: %w", err)
+	}
+	for kind, deps := range map[string]map[string]string{
+		"dependencies": m.Dependencies, "devDependencies": m.DevDependencies, "optionalDependencies": m.OptionalDependencies,
+	} {
+		for name := range deps {
+			if _, dup := a.declared[name]; !dup || kind == "dependencies" {
+				a.declared[name] = kind
+			}
+		}
+	}
+	a.rep.Declared = len(a.declared)
+	a.manifestUses("package.json", raw, m.Scripts)
+	a.walk(dir, "", 0)
+	a.typesUses()
+
+	for name, kind := range a.declared {
+		if ev, ok := a.used[name]; ok {
+			a.rep.Used = append(a.rep.Used, Use{Name: name, Evidence: ev})
+			continue
+		}
+		a.rep.Unused = append(a.rep.Unused, Finding{Name: name, Kind: kind, Reason: a.reason(name)})
+	}
+	sort.Slice(a.rep.Unused, func(i, j int) bool { return a.rep.Unused[i].Name < a.rep.Unused[j].Name })
+	sort.Slice(a.rep.Used, func(i, j int) bool { return a.rep.Used[i].Name < a.rep.Used[j].Name })
+	if a.rep.Unused == nil {
+		a.rep.Unused = []Finding{}
+	}
+	return a.rep, nil
+}
+
+func (a *analyzer) reason(name string) string {
+	r := fmt.Sprintf("no import/require in %d scanned file(s), no script runs it, no tool config names it", a.rep.FilesScanned)
+	if strings.HasPrefix(name, "@types/") {
+		r = "type package whose runtime package is unused or absent; " + r
+	}
+	if a.rep.Skipped.Truncated {
+		r += " (walk hit its cap: partial)"
+	}
+	return r
+}
+
+// read returns a file's bytes only if it is a regular, non-symlink file within
+// the caps. nil, nil means "skipped" (counted in rep.Skipped).
+func (a *analyzer) read(path string) ([]byte, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case fi.Mode()&os.ModeSymlink != 0:
+		a.rep.Skipped.Symlinks++
+		return nil, nil
+	case !fi.Mode().IsRegular():
+		a.rep.Skipped.NotRegular++
+		return nil, nil
+	case fi.Size() > maxFileBytes:
+		a.rep.Skipped.TooLarge++
+		return nil, nil
+	}
+	if a.rep.FilesScanned >= maxFiles || a.bytes+fi.Size() > maxTotalBytes {
+		a.rep.Skipped.Truncated = true
+		return nil, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		a.rep.Skipped.Unreadable++
+		return nil, nil
+	}
+	defer f.Close()
+	// Re-check after open: the path must still be the regular file we vetted.
+	if fi2, err := f.Stat(); err != nil || !os.SameFile(fi, fi2) || !fi2.Mode().IsRegular() {
+		a.rep.Skipped.Unreadable++
+		return nil, nil
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxFileBytes+1))
+	if err != nil || int64(len(b)) > maxFileBytes {
+		a.rep.Skipped.Unreadable++
+		return nil, nil
+	}
+	a.rep.FilesScanned++
+	a.bytes += int64(len(b))
+	return b, nil
+}
+
+func (a *analyzer) walk(dir, rel string, depth int) {
+	if depth > maxDepth || a.rep.Skipped.Truncated {
+		return
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		a.rep.Skipped.Unreadable++
+		return
+	}
+	for _, e := range ents {
+		if a.rep.Skipped.Truncated {
+			return
+		}
+		name, path := e.Name(), filepath.Join(dir, e.Name())
+		relPath := filepath.ToSlash(filepath.Join(rel, name))
+		// ReadDir reports the entry itself (lstat): a symlink is never followed.
+		if e.Type()&os.ModeSymlink != 0 {
+			a.rep.Skipped.Symlinks++
+			continue
+		}
+		if e.IsDir() {
+			if !skipDirs[name] {
+				a.walk(path, relPath, depth+1)
+			}
+			continue
+		}
+		cfg := configKind(name)
+		isSrc := srcExt[strings.ToLower(filepath.Ext(name))]
+		isNestedManifest := name == "package.json" && rel != ""
+		if !isSrc && cfg == "" && !isNestedManifest {
+			continue
+		}
+		if !e.Type().IsRegular() {
+			a.rep.Skipped.NotRegular++
+			continue
+		}
+		b, err := a.read(path)
+		if err != nil || b == nil {
+			continue
+		}
+		if isNestedManifest {
+			var m manifest
+			if json.Unmarshal(b, &m) == nil {
+				a.manifestUses(relPath, b, m.Scripts)
+			}
+			continue
+		}
+		if isSrc {
+			code := b
+			switch filepath.Ext(name) {
+			case ".vue", ".svelte", ".astro":
+				code = scriptBlocks(b)
+			}
+			for _, im := range findImports(code) {
+				how := "import"
+				if im.typeOnly {
+					how = "type-only import"
+				}
+				a.markSpec(im.spec, how+" in "+relPath)
+			}
+		}
+		if cfg != "" {
+			a.configUses(cfg, relPath, b)
+		}
+	}
+}
+
+var (
+	scriptTagRe   = regexp.MustCompile(`(?is)<script\b[^>]*>(.*?)</script>`)
+	frontmatterRe = regexp.MustCompile(`(?s)\A\s*---\n(.*?)\n---`)
+)
+
+// scriptBlocks keeps only the code parts of a .vue/.svelte/.astro file.
+func scriptBlocks(b []byte) []byte {
+	var out []byte
+	if m := frontmatterRe.FindSubmatch(b); m != nil {
+		out = append(out, m[1]...)
+		out = append(out, '\n')
+	}
+	for _, m := range scriptTagRe.FindAllSubmatch(b, -1) {
+		out = append(out, m[1]...)
+		out = append(out, '\n')
+	}
+	return out
+}
+
+var builtins = map[string]bool{}
+
+func init() {
+	for _, n := range strings.Fields(`assert async_hooks buffer child_process cluster console constants crypto
+		dgram diagnostics_channel dns domain events fs http http2 https inspector module net os path
+		perf_hooks process punycode querystring readline repl stream string_decoder sys timers tls
+		trace_events tty url util v8 vm wasi worker_threads zlib test`) {
+		builtins[n] = true
+	}
+}
+
+var nameRe = regexp.MustCompile(`^(@[a-zA-Z0-9][\w.~-]*/)?[a-zA-Z0-9][\w.~-]*$`)
+
+// pkgName maps a module specifier to its package name ("" if it is relative,
+// absolute, a URL, a subpath import or otherwise not a package).
+func pkgName(spec string) string {
+	if spec == "" || strings.ContainsAny(spec, ":\\ ") || spec[0] == '.' || spec[0] == '/' || spec[0] == '#' {
+		return ""
+	}
+	parts := strings.Split(spec, "/")
+	name := parts[0]
+	if spec[0] == '@' {
+		if len(parts) < 2 {
+			return ""
+		}
+		name = parts[0] + "/" + parts[1]
+	}
+	if !nameRe.MatchString(name) {
+		return ""
+	}
+	return name
+}
+
+// markSpec records a module specifier seen in code.
+func (a *analyzer) markSpec(spec, evidence string) {
+	if strings.HasPrefix(spec, "node:") {
+		if a.builtinUsed == "" {
+			a.builtinUsed = "node builtin " + evidence
+		}
+		return
+	}
+	name := pkgName(spec)
+	if name == "" {
+		return
+	}
+	if builtins[name] && a.declared[name] == "" {
+		if a.builtinUsed == "" {
+			a.builtinUsed = "node builtin " + evidence
+		}
+		return
+	}
+	a.mark(name, evidence)
+}
+
+func (a *analyzer) mark(name, evidence string) {
+	if _, seen := a.seen[name]; !seen {
+		a.seen[name] = evidence
+	}
+	if _, ok := a.declared[name]; !ok {
+		return
+	}
+	if _, seen := a.used[name]; !seen {
+		a.used[name] = evidence
+	}
+}
+
+// manifestUses handles a package.json: bins/packages its scripts run, and the
+// tool configs that can live inside it (eslintConfig, babel, prettier, …).
+func (a *analyzer) manifestUses(relPath string, raw []byte, scripts map[string]string) {
+	bins := a.binIndex()
+	names := make([]string, 0, len(scripts))
+	for k := range scripts {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	for _, s := range names {
+		toks := scriptTokens(scripts[s])
+		for _, tok := range toks {
+			ev := fmt.Sprintf("script %q in %s runs %s", s, relPath, tok)
+			// vitest --coverage loads its provider package implicitly.
+			if tok == "--coverage" && strings.Contains(" "+strings.Join(toks, " ")+" ", " vitest ") {
+				a.mark("@vitest/coverage-v8", ev)
+				a.mark("@vitest/coverage-istanbul", ev)
+			}
+			if dep, ok := bins[tok]; ok {
+				a.mark(dep, ev)
+			}
+			if n := pkgName(tok); n != "" {
+				a.mark(n, ev)
+			}
+		}
+	}
+	var top map[string]json.RawMessage
+	if json.Unmarshal(raw, &top) != nil {
+		return
+	}
+	for key, kind := range map[string]string{"eslintConfig": "eslint", "babel": "babel", "prettier": "prettier", "postcss": "postcss", "jest": "generic", "stylelint": "generic"} {
+		if v, ok := top[key]; ok {
+			a.configUses(kind, relPath+" ("+key+")", v)
+		}
+	}
+}
+
+// scriptTokens splits a shell command line into words, also splitting
+// --flag=value and stripping a node_modules/.bin/ prefix.
+func scriptTokens(cmd string) []string {
+	var out []string
+	for _, w := range strings.FieldsFunc(cmd, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\n' || strings.ContainsRune("&|;()<>\"'`=", r)
+	}) {
+		w = strings.TrimPrefix(w, "./")
+		w = strings.TrimPrefix(w, "node_modules/.bin/")
+		if w != "" {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// binIndex maps bin name -> declared dep, from each installed dep's own
+// package.json (only when it resolves inside the project), falling back to the
+// unscoped package name.
+func (a *analyzer) binIndex() map[string]string {
+	idx := map[string]string{}
+	for name := range a.declared {
+		if !strings.HasPrefix(name, "@") { // a scoped pkg has no default bin name
+			idx[name] = name
+		}
+		for _, b := range a.installedBins(name) {
+			idx[b] = name
+		}
+	}
+	return idx
+}
+
+func (a *analyzer) installedBins(name string) []string {
+	if !nameRe.MatchString(name) {
+		return nil
+	}
+	p, err := filepath.EvalSymlinks(filepath.Join(a.root, "node_modules", filepath.FromSlash(name), "package.json"))
+	if err != nil || !strings.HasPrefix(p, a.rootReal+string(filepath.Separator)) {
+		return nil
+	}
+	fi, err := os.Lstat(p)
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxFileBytes {
+		return nil
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return nil
+	}
+	var m struct {
+		Bin json.RawMessage `json:"bin"`
+	}
+	if json.Unmarshal(raw, &m) != nil || len(m.Bin) == 0 {
+		return nil
+	}
+	var one string
+	if json.Unmarshal(m.Bin, &one) == nil {
+		return []string{name[strings.LastIndex(name, "/")+1:]}
+	}
+	var many map[string]string
+	if json.Unmarshal(m.Bin, &many) != nil {
+		return nil
+	}
+	out := make([]string, 0, len(many))
+	for k := range many {
+		out = append(out, k)
+	}
+	return out
+}
+
+// configKind classifies a tool config file by basename ("" = not a config).
+func configKind(name string) string {
+	l := strings.ToLower(name)
+	switch {
+	case strings.HasPrefix(l, ".eslintrc") || strings.HasPrefix(l, "eslint.config."):
+		return "eslint"
+	case strings.HasPrefix(l, ".babelrc") || strings.HasPrefix(l, "babel.config."):
+		return "babel"
+	case strings.HasPrefix(l, ".prettierrc") || strings.HasPrefix(l, "prettier.config."):
+		return "prettier"
+	case strings.HasPrefix(l, ".postcssrc") || strings.HasPrefix(l, "postcss.config."):
+		return "postcss"
+	case strings.HasPrefix(l, "tsconfig") && strings.HasSuffix(l, ".json"), l == "jsconfig.json":
+		return "tsconfig"
+	case strings.Contains(l, ".config."), strings.HasPrefix(l, ".") && strings.Contains(l, "rc"):
+		return "generic"
+	}
+	return ""
+}
+
+var wordRe = regexp.MustCompile(`@?[A-Za-z0-9][\w.~-]*(?:/[\w.~-]+)*`)
+
+// configUses marks deps a tool config names, expanding each tool's shorthand
+// (eslint "react" -> eslint-plugin-react, babel "@babel/env" -> @babel/preset-env…).
+func (a *analyzer) configUses(kind, relPath string, b []byte) {
+	for _, w := range wordRe.FindAllString(strings.ReplaceAll(string(b), "plugin:", " "), -1) {
+		base := pkgName(w)
+		if base == "" {
+			continue
+		}
+		ev := fmt.Sprintf("named in %s (%s config)", relPath, kind)
+		for _, c := range configCandidates(kind, base) {
+			a.mark(c, ev)
+		}
+	}
+}
+
+func configCandidates(kind, n string) []string {
+	out := []string{n}
+	scope, short := "", n
+	if i := strings.Index(n, "/"); i > 0 {
+		scope, short = n[:i], n[i+1:]
+	}
+	prefixed := func(prefixes ...string) {
+		for _, p := range prefixes {
+			if scope == "" {
+				out = append(out, p+n)
+			} else {
+				out = append(out, scope+"/"+p+short, scope+"/"+strings.TrimSuffix(p, "-"))
+			}
+		}
+	}
+	switch kind {
+	case "eslint":
+		prefixed("eslint-plugin-", "eslint-config-")
+	case "babel":
+		prefixed("babel-plugin-", "babel-preset-", "plugin-", "preset-")
+	case "prettier":
+		prefixed("prettier-plugin-")
+	case "postcss":
+		prefixed("postcss-")
+	case "tsconfig":
+		out = append(out, "@types/"+n)
+	case "generic":
+		if n == "v8" || n == "istanbul" { // vitest coverage.provider
+			out = append(out, "@vitest/coverage-"+n)
+		}
+	}
+	return out
+}
+
+// typesUses: @types/x is used when x is used (or, for @types/node, when a node
+// builtin is imported).
+func (a *analyzer) typesUses() {
+	for name := range a.declared {
+		if !strings.HasPrefix(name, "@types/") {
+			continue
+		}
+		if _, ok := a.used[name]; ok {
+			continue
+		}
+		base := strings.TrimPrefix(name, "@types/")
+		if base == "node" {
+			if a.builtinUsed != "" {
+				a.used[name] = a.builtinUsed
+			}
+			continue
+		}
+		if i := strings.Index(base, "__"); i > 0 {
+			base = "@" + base[:i] + "/" + base[i+2:]
+		}
+		if ev, ok := a.seen[base]; ok {
+			a.used[name] = "types for " + base + " (" + ev + ")"
+		}
+	}
+}

@@ -1,0 +1,274 @@
+package unused
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func write(t *testing.T, dir, rel, body string) {
+	t.Helper()
+	p := filepath.Join(dir, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func unusedNames(r *Report) map[string]bool {
+	m := map[string]bool{}
+	for _, f := range r.Unused {
+		m[f.Name] = true
+	}
+	return m
+}
+
+func evidence(r *Report, name string) string {
+	for _, u := range r.Used {
+		if u.Name == name {
+			return u.Evidence
+		}
+	}
+	return ""
+}
+
+func analyze(t *testing.T, dir string) *Report {
+	t.Helper()
+	r, err := Analyze(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func TestFindImports(t *testing.T) {
+	src := `
+import a from "a";
+import { b } from 'b/sub';
+import 'side-effect';
+export * from "re-export";
+const c = require('c');
+const d = await import("d");
+require.resolve("e");
+import type { T } from "type-only";
+export type { U } from "type-reexport";
+import type from "typenamed";
+// import x from "commented-line";
+/* const y = require("commented-block"); */
+const s = "require('in-string')";
+const t2 = 'import z from "in-string-2"';
+const re = /from 'in-regex'/;
+const tmpl = ` + "`import(\"in-template\")`" + `;
+obj.require("member-call");
+const n = 4 / 2; const m = "after-division";
+`
+	got := map[string]bool{}
+	typeOnly := map[string]bool{}
+	for _, im := range findImports([]byte(src)) {
+		got[im.spec] = true
+		typeOnly[im.spec] = im.typeOnly
+	}
+	for _, want := range []string{"a", "b/sub", "side-effect", "re-export", "c", "d", "e", "type-only", "type-reexport", "typenamed"} {
+		if !got[want] {
+			t.Errorf("missing %q (got %v)", want, got)
+		}
+	}
+	for _, bad := range []string{"commented-line", "commented-block", "in-string", "in-string-2", "in-regex", "in-template", "member-call", "after-division"} {
+		if got[bad] {
+			t.Errorf("false positive %q", bad)
+		}
+	}
+	if !typeOnly["type-only"] || !typeOnly["type-reexport"] || typeOnly["a"] || typeOnly["typenamed"] {
+		t.Errorf("typeOnly wrong: %v", typeOnly)
+	}
+}
+
+func TestPkgName(t *testing.T) {
+	for in, want := range map[string]string{
+		"lodash": "lodash", "lodash/fp": "lodash", "@scope/pkg/x": "@scope/pkg", "@scope": "",
+		"./rel": "", "../up": "", "/abs": "", "#internal": "", "node:fs": "", "https://x": "",
+		"": "", "a b": "",
+	} {
+		if got := pkgName(in); got != want {
+			t.Errorf("pkgName(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestAnalyzeBasic(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "package.json", `{
+	  "dependencies": {"used-dep": "1", "unused-dep": "1", "@scope/lib": "1", "typed": "1"},
+	  "devDependencies": {"vitest": "1", "@types/typed": "1", "@types/node": "1", "@types/gone": "1",
+	    "eslint-plugin-react": "1", "@typescript-eslint/eslint-plugin": "1", "@babel/preset-env": "1",
+	    "ts-node": "1", "tool-with-bin": "1", "only-in-dist": "1"},
+	  "optionalDependencies": {"opt-unused": "1"},
+	  "scripts": {"test": "vitest run && node -r ts-node/register x.ts", "lint": "./node_modules/.bin/tw --fix"}
+	}`)
+	write(t, dir, "node_modules/tool-with-bin/package.json", `{"name":"tool-with-bin","bin":{"tw":"cli.js"}}`)
+	write(t, dir, "src/index.ts", `import x from "used-dep"; import y from "@scope/lib/deep"; import fs from "node:fs";
+import type { Z } from "typed";`)
+	write(t, dir, ".eslintrc.json", `{"plugins": ["react"], "extends": ["plugin:@typescript-eslint/recommended"]}`)
+	write(t, dir, "babel.config.json", `{"presets": ["@babel/env"]}`)
+	write(t, dir, "dist/bundle.js", `require("only-in-dist")`)
+	write(t, dir, "node_modules/x/index.js", `require("unused-dep")`)
+
+	r := analyze(t, dir)
+	un := unusedNames(r)
+	for _, want := range []string{"unused-dep", "opt-unused", "@types/gone", "only-in-dist"} {
+		if !un[want] {
+			t.Errorf("%s should be unused; unused=%v", want, un)
+		}
+	}
+	for _, used := range []string{"used-dep", "@scope/lib", "typed", "vitest", "@types/typed", "@types/node",
+		"eslint-plugin-react", "@typescript-eslint/eslint-plugin", "@babel/preset-env", "ts-node", "tool-with-bin"} {
+		if un[used] {
+			t.Errorf("%s reported unused; used=%v", used, r.Used)
+		}
+	}
+	if r.Declared != 15 {
+		t.Errorf("declared = %d", r.Declared)
+	}
+	if ev := evidence(r, "typed"); !strings.Contains(ev, "type-only import in src/index.ts") {
+		t.Errorf("typed evidence = %q", ev)
+	}
+	if ev := evidence(r, "eslint-plugin-react"); !strings.Contains(ev, ".eslintrc.json") {
+		t.Errorf("eslint evidence = %q", ev)
+	}
+	if ev := evidence(r, "tool-with-bin"); !strings.Contains(ev, `script "lint"`) {
+		t.Errorf("bin evidence = %q", ev)
+	}
+	for _, f := range r.Unused {
+		if f.Name == "opt-unused" && f.Kind != "optionalDependencies" {
+			t.Errorf("kind = %q", f.Kind)
+		}
+	}
+}
+
+func TestAnalyzeMonorepoAndSFC(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "package.json", `{"workspaces": ["packages/*", "../outside/*"], "devDependencies": {"turbo": "1", "vue-only": "1", "ws-script": "1"}}`)
+	write(t, dir, "packages/a/package.json", `{"name":"a","dependencies":{"x":"1"},"scripts":{"build":"ws-script build"}}`)
+	write(t, dir, "packages/a/src/App.vue", `<template><p>don't import "nope"</p></template>
+<script setup lang="ts">import V from "vue-only"</script>`)
+	r := analyze(t, dir)
+	un := unusedNames(r)
+	if !un["turbo"] || un["vue-only"] || un["ws-script"] {
+		t.Errorf("unused = %v used = %v", un, r.Used)
+	}
+}
+
+func TestVitestCoverageProvider(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "package.json", `{"devDependencies":{"vitest":"1","@vitest/coverage-v8":"1","@vitest/coverage-istanbul":"1"},"scripts":{"cov":"vitest run --coverage"}}`)
+	if un := unusedNames(analyze(t, dir)); len(un) != 0 {
+		t.Errorf("script --coverage: unused = %v", un)
+	}
+	dir = t.TempDir()
+	write(t, dir, "package.json", `{"devDependencies":{"@vitest/coverage-istanbul":"1","@vitest/coverage-v8":"1"}}`)
+	write(t, dir, "vitest.config.ts", `export default { test: { coverage: { provider: "istanbul" } } }`)
+	if un := unusedNames(analyze(t, dir)); un["@vitest/coverage-istanbul"] || !un["@vitest/coverage-v8"] {
+		t.Errorf("config provider: unused = %v", un)
+	}
+}
+
+// A scoped package has no default bin: `npm test` must not "run" @playwright/test.
+func TestScopedNoDefaultBin(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "package.json", `{"devDependencies":{"@playwright/test":"1"},"scripts":{"all":"npm test"}}`)
+	if !unusedNames(analyze(t, dir))["@playwright/test"] {
+		t.Error("scoped package matched by its last segment")
+	}
+}
+
+func TestNoPackageJSON(t *testing.T) {
+	if _, err := Analyze(t.TempDir()); err != ErrNoPackageJSON {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// U1: a committed symlinked file (src/x.js -> a secret) must never be read.
+func TestU1SymlinkedFileNotRead(t *testing.T) {
+	dir := t.TempDir()
+	secret := filepath.Join(t.TempDir(), "id_rsa.js")
+	write(t, filepath.Dir(secret), "id_rsa.js", `require("leaked")`)
+	write(t, dir, "package.json", `{"dependencies":{"leaked":"1"}}`)
+	if err := os.Symlink(secret, filepath.Join(dir, "x.js")); err != nil {
+		t.Skip("symlinks unsupported:", err)
+	}
+	r := analyze(t, dir)
+	if !unusedNames(r)["leaked"] {
+		t.Fatalf("symlinked file was read: %v", r.Used)
+	}
+	if r.Skipped.Symlinks != 1 {
+		t.Errorf("symlinks skipped = %d", r.Skipped.Symlinks)
+	}
+	// A symlinked package.json is refused too.
+	dir2 := t.TempDir()
+	os.Symlink(filepath.Join(dir, "package.json"), filepath.Join(dir2, "package.json"))
+	if _, err := Analyze(dir2); err != ErrNoPackageJSON {
+		t.Errorf("symlinked package.json: err = %v", err)
+	}
+}
+
+// U1: a 5 MiB file is skipped and counted, not read.
+func TestU1LargeFileSkipped(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "package.json", `{"dependencies":{"big":"1"}}`)
+	write(t, dir, "big.js", `require("big");`+strings.Repeat(" ", 5<<20))
+	r := analyze(t, dir)
+	if r.Skipped.TooLarge != 1 || !unusedNames(r)["big"] {
+		t.Errorf("too_large = %d unused = %v", r.Skipped.TooLarge, unusedNames(r))
+	}
+}
+
+// U1: a symlinked dir that loops back to the root ends (never followed).
+func TestU1SymlinkDirLoopEnds(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "package.json", `{"dependencies":{"a":"1"}}`)
+	write(t, dir, "src/a.js", `require("a")`)
+	if err := os.Symlink(dir, filepath.Join(dir, "src", "loop")); err != nil {
+		t.Skip("symlinks unsupported:", err)
+	}
+	r := analyze(t, dir)
+	if r.Skipped.Symlinks != 1 || unusedNames(r)["a"] {
+		t.Errorf("symlinks = %d unused = %v", r.Skipped.Symlinks, unusedNames(r))
+	}
+}
+
+// U1: the file-count and byte caps stop the walk and mark it partial.
+func TestU1CapsTruncate(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "package.json", `{"dependencies":{"late":"1"}}`)
+	for _, n := range []string{"a", "b", "c", "d"} {
+		write(t, dir, "src/"+n+".js", `require("late")`)
+	}
+	defer func(f int, b int64) { maxFiles, maxTotalBytes = f, b }(maxFiles, maxTotalBytes)
+	maxFiles = 1 // package.json alone fills it
+	r := analyze(t, dir)
+	if !r.Skipped.Truncated || !unusedNames(r)["late"] || !strings.Contains(r.Unused[0].Reason, "partial") {
+		t.Errorf("file cap: %+v", r)
+	}
+	maxFiles, maxTotalBytes = 20000, 60
+	r = analyze(t, dir)
+	if !r.Skipped.Truncated {
+		t.Errorf("byte cap not hit: %+v", r.Skipped)
+	}
+}
+
+// installedBins must not follow node_modules/<dep> outside the project.
+func TestInstalledBinsContained(t *testing.T) {
+	dir, out := t.TempDir(), t.TempDir()
+	write(t, out, "evil/package.json", `{"bin":{"evilbin":"x"}}`)
+	write(t, dir, "package.json", `{"devDependencies":{"evil":"1"},"scripts":{"x":"evilbin"}}`)
+	os.MkdirAll(filepath.Join(dir, "node_modules"), 0o755)
+	if err := os.Symlink(filepath.Join(out, "evil"), filepath.Join(dir, "node_modules", "evil")); err != nil {
+		t.Skip(err)
+	}
+	if !unusedNames(analyze(t, dir))["evil"] {
+		t.Error("bin read through a symlink escaping the project")
+	}
+}

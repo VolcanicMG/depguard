@@ -123,6 +123,15 @@ func toolDefs() []map[string]any {
 				"required":   []string{"dir"},
 			},
 		},
+		{
+			"name":        "find_unused_dependencies",
+			"description": "Report-only, read-only: list the dependencies a project's package.json declares (dependencies, devDependencies, optionalDependencies) that nothing appears to use — no import/require in its JS/TS sources, no bin run from a package.json script, no mention in a tool config (eslint/babel/prettier/postcss/tsconfig). Each finding has a reason; used deps carry the first evidence found. Heuristic: dynamic requires and unusual tooling can make a used dep look unused, so verify before removing. Never changes the check verdict.",
+			"inputSchema": map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"dir": strProp("absolute path to the project directory (containing package.json)")},
+				"required":   []string{"dir"},
+			},
+		},
 	}
 }
 
@@ -178,6 +187,15 @@ func callTool(params json.RawMessage) map[string]any {
 			return toolTextNote(res, checkBypassNote)
 		}
 		return toolText(res)
+	case "find_unused_dependencies":
+		if p.Arguments.Dir == "" {
+			return toolError("find_unused_dependencies requires 'dir'")
+		}
+		rep, err := analyzeUnused(p.Arguments.Dir)
+		if err != nil {
+			return toolError(err.Error())
+		}
+		return toolText(rep)
 	default:
 		return toolError("unknown tool: " + p.Name)
 	}
