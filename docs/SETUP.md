@@ -305,7 +305,10 @@ Tips:
   verifies a package's npm build-provenance attestation (Sigstore/SLSA — DSSE
   signature, Fulcio cert chain, tarball-digest binding) and blocks a tampered
   claim. Both `new-maintainer` and `provenance` fetch per package, so they're off
-  by default.
+  by default. `unused` lists declared deps nothing imports, runs from a script or
+  names in a tool config — report-only, never gates; off by default because it
+  walks the source tree on every `guard check`. Run `guard unused` once first to
+  see what it reports; it's a heuristic, so confirm before removing a dep.
 - **`license-deny:` / `license-allow:` gate dependency licenses.** Deny-list SPDX
   ids (`GPL-3.0`, `AGPL-3.0`, …) to BLOCK installed packages that declare them, or
   switch to allowlist mode with `license-allow:` so only the listed licenses pass
@@ -478,7 +481,7 @@ install. Don't raise `advisory-threshold` for this — that loosens every packag
 Expose the scanners to an AI agent over stdio:
 
 ```sh
-guard mcp        # tools: scan_package, check_dependencies
+guard mcp        # tools: scan_package, check_dependencies, find_unused_dependencies
 ```
 
 Every result is wrapped as **untrusted data**, and the scanner flags

@@ -1102,6 +1102,45 @@ Named here so they are choices, not oversights:
   whose commits change package manager mid-history is scanned per ref, not per
   commit.
 
+## 11g. Unused dependencies (guard unused)
+
+Hygiene, not a defense layer: a dep nobody uses is pure attack surface, so
+listing it is the cheapest risk cut there is. Report-only everywhere.
+
+```
+ guard unused [--json] [dir]        flag: [unused] → a row in guard check
+ find_unused_dependencies (MCP)     (text, --json `unused`, MCP) — never
+                                    touches ok / exit code / Degraded
+ declared = package.json dependencies + devDependencies + optionalDependencies
+            (not peer)
+ used     = import / export-from / import() / require() / require.resolve()
+            in .js .mjs .cjs .jsx .ts .mts .cts .tsx (+ <script> of
+            .vue/.svelte, .astro frontmatter); a tokenizer skips comments,
+            strings, regex and template literals
+          | a bin (from node_modules/<dep>/package.json, only if it resolves
+            inside the project) or package name in any package.json script
+          | named in a tool config, with its shorthand expanded (eslint
+            "react" → eslint-plugin-react, babel "@babel/env" → preset-env,
+            prettier/postcss plugins, tsconfig "types" → @types/x,
+            vitest coverage provider)
+          | @types/x when x (or a node builtin, for @types/node) is used
+```
+
+The walk treats the tree as hostile (the MCP `dir` arg can name anything):
+`Lstat`-driven, **never follows a symlink** (file or dir — a committed
+`src/x.js -> ~/.ssh/id_rsa` is skipped, and link loops can't happen), reads
+**regular files only** (a FIFO or device would block), and caps per-file
+size (1 MiB, skipped + counted), file count and total bytes (cap hit = the
+report says "partial"). Skips node_modules, VCS dirs, vendor and build
+output. No network; workspace globs and tsconfig `paths` are never resolved.
+Names and paths are `printable()`-filtered on the terminal; MCP output
+carries the untrusted-data banner.
+
+LIMITS: a heuristic. Computed `require(x)`, globals, CLI tools called by
+name from outside package.json, and unusual plugin conventions can make a
+used dep look unused; config mentions count even when commented out (that
+errs toward "used"). Confirm before removing.
+
 ## 12. Open items
 
 1. ~~§9 fallback~~ — **resolved: warn-then-approve** (run uncontained only on explicit

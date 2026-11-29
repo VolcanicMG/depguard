@@ -7,9 +7,9 @@ package unused
 type tokKind uint8
 
 const (
-	tIdent tokKind = iota // identifiers, keywords and numbers
-	tString               // '…' "…" and `…` without ${}
-	tPunct                // any other single char (incl. a template with ${})
+	tIdent  tokKind = iota // identifiers, keywords and numbers
+	tString                // '…' "…" and `…` without ${}
+	tPunct                 // any other single char (incl. a template with ${})
 )
 
 type token struct {

@@ -27,4 +27,3 @@ func TestU1FifoSkipped(t *testing.T) {
 		t.Fatal("Analyze blocked on a FIFO")
 	}
 }
-
