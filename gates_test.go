@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"depguard/internal/attestation"
 	"depguard/internal/config"
 	"depguard/internal/waivers"
 )
@@ -250,5 +251,31 @@ func TestIntegrityGatePerRefOffRegistry(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "1 off-registry") {
 		t.Errorf("error = %q, want the off-registry finding", err)
+	}
+}
+
+func TestReportProvenanceUnloggedWarnsButNeverCounts(t *testing.T) {
+	var out, errw strings.Builder
+	res := []attestation.Result{
+		{Name: "a", Version: "1.0.0", Status: attestation.StatusVerified, Source: "github.com/o/a"},
+		{Name: "b", Version: "2.0.0", Status: attestation.StatusUnlogged, Note: "no tlog entry\x1b[31m"},
+	}
+	v, inv, deg := reportProvenance(res, false, &out, &errw)
+	if v != 1 || inv != 0 || deg != 0 {
+		t.Fatalf("counts = %d/%d/%d, want 1/0/0 (unlogged must not gate or degrade)", v, inv, deg)
+	}
+	if !strings.Contains(errw.String(), "provenance unlogged for b@2.0.0") || !strings.Contains(errw.String(), "no tlog entry") {
+		t.Fatalf("unlogged line missing: %q", errw.String())
+	}
+	if strings.Contains(errw.String(), "\x1b[31m") {
+		t.Fatalf("note not sanitized: %q", errw.String())
+	}
+	if strings.Contains(out.String(), "b@2.0.0") {
+		t.Fatalf("unlogged must never print as verified: %q", out.String())
+	}
+	errw.Reset()
+	reportProvenance(res, true, &out, &errw)
+	if errw.Len() != 0 {
+		t.Fatalf("quiet must suppress the unlogged line: %q", errw.String())
 	}
 }
