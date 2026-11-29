@@ -50,3 +50,14 @@ Zero dependencies (stdlib only). Nothing in the background. Fail closed on name/
 
 ## Process
 Each role: `gitreach_begin` (task + its owned paths as scope, cwd = its worktree), notes/describes as it goes, `gitreach_finish` before `done`. Commit on its branch as it goes. Ask the lead over the bus instead of guessing.
+
+## Amendment 1 (lead, after the security threat model — `security pass 1`)
+Decisions:
+- **Workspace keys (S2):** npm workspace keys like `packages/x/node_modules/y` are legit. Containment = the key matches the strict grammar `(<seg>/)*node_modules/<npm-name>(/node_modules/<npm-name>)*` (no `.`, `..`, empty segment, `\`, `:`, `,`) AND `EvalSymlinks(pkgDir)` sits under `EvalSymlinks(dir)` with no symlink in any component (Lstat each). Mounts use `--mount type=bind,source=,target=[,readonly]`, never `-v` string concat.
+- **Two node lockfiles (S4):** more than one of package-lock.json / pnpm-lock.yaml / yarn.lock present → fail closed with "ambiguous lockfiles: <list>" in install, ci and check (text, --json, MCP). lockgraph owns this; for it lockgraph may edit `snapshot.go`, `gates.go` and the call sites in `cmd_check.go` (nothing else in those files). Helper lives in `internal/lockfile`.
+- **No Rekor data (R1):** new informational status **UNLOGGED** (signature verified, but no transparency-log evidence: no tlog entry, v0.2+ bundle without inclusionProof, or unknown bundle mediaType). UNLOGGED never gates and never counts as Degraded (so `on-check-error: fail` repos stay green), and is never shown as VERIFIED. VERIFIED now requires SET + (proof when the bundle version carries one) + binding + time all on ONE entry. INVALID only for a proven mismatch. DEGRADED stays "couldn't complete" (fetch/parse failure, trusted_root parse failure per R7).
+- **yarn classic scripts: deferred** (Y1's identity rules make it a run of its own). yarn classic + Berry `why` stay in scope.
+- **lockgraph order:** the pre-existing npm fixes first, each with its tests, each its own commit: S2 → S1 → S3 → S5 → S4 → L1; then the pnpm work with P1, P2, P3, L2.
+- **provenance:** R1–R8 are requirements (R6 EKU/issuer and R8 cache-name/URL-escape included).
+- **unused:** U1 is a requirement.
+- **Docs (lead):** Y2 limit line in DESIGN.
