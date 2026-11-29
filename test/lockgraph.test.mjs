@@ -266,32 +266,77 @@ describe.skipIf(!merged('lockgraph'))('npm script-dir containment (lockfile keys
   });
 });
 
-// Both lockfiles in one tree: enumeration must not silently pick one (S4).
+// Two node lockfiles in one tree: enumeration must not silently pick one (S4).
+// npm-shrinkwrap.json is a node lockfile too (H-1).
 describe.skipIf(!merged('lockgraph'))('ambiguous lockfiles fail closed (Amendment 1, S4)', () => {
-  function twoLocks() {
+  const EMPTY_NPM = JSON.stringify({ lockfileVersion: 3, packages: { '': {} } });
+  const PAIRS = {
+    'pnpm-lock.yaml + package-lock.json': ['package-lock.json', /pnpm-lock\.yaml/, /package-lock\.json/],
+    'npm-shrinkwrap.json + package-lock.json': ['npm-shrinkwrap.json', /npm-shrinkwrap\.json/, /package-lock\.json/],
+  };
+  /** A pnpm fixture plus package-lock.json, or package-lock.json plus a shrinkwrap. */
+  function twoLocks(pair) {
     const { dir } = track(copyFixture('lockgraph/why-pnpm-v9'));
-    writeFileSync(join(dir, 'package-lock.json'), JSON.stringify({ lockfileVersion: 3, packages: { '': {} } }));
+    if (pair.startsWith('npm-shrinkwrap')) rmSync(join(dir, 'pnpm-lock.yaml'));
+    writeFileSync(join(dir, 'package-lock.json'), EMPTY_NPM);
+    if (pair.startsWith('npm-shrinkwrap')) writeFileSync(join(dir, 'npm-shrinkwrap.json'), EMPTY_NPM);
     writeFileSync(join(dir, '.guardrc'), `registry: ${reg.url}\n`);
     return dir;
   }
 
-  it('guard check names both lockfiles and fails (text)', async () => {
-    const res = await guard(twoLocks(), ['check']);
-    expect(res.code).not.toBe(0);
-    expect(plain(res.stdout + res.stderr)).toMatch(/ambiguous lockfiles: .*package-lock\.json.*pnpm-lock\.yaml|ambiguous lockfiles: .*pnpm-lock\.yaml.*package-lock\.json/);
+  for (const [pair, [, a, b]] of Object.entries(PAIRS)) {
+    it(`${pair}: guard check names both and fails (text)`, async () => {
+      const res = await guard(twoLocks(pair), ['check']);
+      const out = plain(res.stdout + res.stderr);
+      expect(res.code).not.toBe(0);
+      expect(out).toContain('ambiguous lockfiles:');
+      expect(out).toMatch(a);
+      expect(out).toMatch(b);
+    });
+
+    it(`${pair}: guard check --json prints {ok:false, error} on stdout`, async () => {
+      const res = await guard(twoLocks(pair), ['check', '--json']);
+      expect(res.code).not.toBe(0);
+      const doc = JSON.parse(res.stdout);
+      expect(doc.ok).toBe(false);
+      expect(doc.error).toContain('ambiguous lockfiles');
+      expect(doc.error).toMatch(a);
+    });
+
+    it(`${pair}: guard install refuses before running any package manager`, async () => {
+      const shim = track(shimPath(['pnpm', 'npm', 'yarn']));
+      const res = await guard(twoLocks(pair), ['install'], shim.env);
+      expect(res.code).not.toBe(0);
+      expect(plain(res.stderr)).toContain('ambiguous lockfiles');
+      expect(shim.calls()).toEqual([]);
+    });
+  }
+});
+
+describe.skipIf(!merged('lockgraph'))('npm-shrinkwrap.json alone is checked like a package-lock (H-1)', () => {
+  /** A project whose only lockfile is a shrinkwrap naming ok-pkg (resolved as given). */
+  function shrinkwrapOnly(resolved) {
+    const p = track(makeProject(reg.url));
+    writeFileSync(join(p.dir, 'npm-shrinkwrap.json'), JSON.stringify({
+      name: 'fixture', lockfileVersion: 3, packages: {
+        '': { name: 'fixture', version: '1.0.0' },
+        'node_modules/ok-pkg': { version: '1.0.0', resolved, integrity: sri('ok-pkg') },
+      },
+    }));
+    return p.dir;
+  }
+
+  it('a clean shrinkwrap passes and its package is counted', async () => {
+    const res = await guard(shrinkwrapOnly(tgz('ok-pkg')), ['check', '--json']);
+    const doc = JSON.parse(res.stdout);
+    expect(res.code).toBe(0);
+    expect(doc.ok).toBe(true);
+    expect(res.stdout).not.toContain('ambiguous');
   });
 
-  it('guard check --json fails with the same reason', async () => {
-    const res = await guard(twoLocks(), ['check', '--json']);
+  it('an off-registry entry in the shrinkwrap gates (it was really read)', async () => {
+    const res = await guard(shrinkwrapOnly('https://evil.example.com/ok-pkg/-/ok-pkg-1.0.0.tgz'), ['check']);
     expect(res.code).not.toBe(0);
-    expect(res.stdout + res.stderr).toContain('ambiguous lockfiles');
-  });
-
-  it('guard install refuses before running any package manager', async () => {
-    const dir = twoLocks();
-    const shim = track(shimPath(['pnpm', 'npm']));
-    const res = await guard(dir, ['install'], shim.env);
-    expect(res.code).not.toBe(0);
-    expect(plain(res.stderr)).toContain('ambiguous lockfiles');
+    expect(plain(res.stdout + res.stderr)).toContain('evil.example.com');
   });
 });

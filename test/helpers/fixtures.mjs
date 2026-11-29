@@ -2,7 +2,7 @@
 // NOT installed (and nothing gets installed for these suites), so tests copy a
 // recorded lockfile + node_modules layout into a temp dir and, where guard
 // shells out to a package manager, put a no-op stand-in on PATH.
-import { cpSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, delimiter } from 'node:path';
 
@@ -38,14 +38,20 @@ export function copyFixture(rel) {
 /**
  * A PATH whose first dir holds no-op stand-ins for `names` (each exits 0), so
  * `guard install` drives its real pre/post-install logic over a fixture tree
- * without a real package manager touching anything.
+ * without a real package manager touching anything. Each call is logged, so a
+ * test can prove a manager was never started.
  * @param {string[]} names - executables to stand in for (e.g. ['pnpm'])
- * @returns {{ env: { PATH: string }, cleanup: () => void }}
+ * @returns {{ env: { PATH: string }, calls: () => string[], cleanup: () => void }}
  */
 export function shimPath(names) {
   const bin = mkdtempSync(join(tmpdir(), 'depguard-shim-'));
-  for (const n of names) writeFileSync(join(bin, n), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-  return { env: { PATH: bin + delimiter + process.env.PATH }, cleanup: () => rmSync(bin, { recursive: true, force: true }) };
+  const log = join(bin, 'calls.log');
+  for (const n of names) writeFileSync(join(bin, n), `#!/bin/sh\necho "${n} $*" >> '${log}'\nexit 0\n`, { mode: 0o755 });
+  return {
+    env: { PATH: bin + delimiter + process.env.PATH },
+    calls: () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : []),
+    cleanup: () => rmSync(bin, { recursive: true, force: true }),
+  };
 }
 
 /** Write `files` ({relPath: content}) under dir, creating parent dirs. */
