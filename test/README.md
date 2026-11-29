@@ -66,7 +66,7 @@ fails open by design, so tests pass either way).
 
 Two deliberate harness choices:
 
-- **stdin is detached** (`execFile` default pipes; guard's termios check sees
+- **stdin is detached** (except `guardTTY`, below) (`execFile` default pipes; guard's termios check sees
   no terminal) → every test exercises the *non-interactive* paths, exactly
   like CI. Interactive prompting has no automated coverage — by design, it
   would need a PTY; verify it manually with `guard install` in a terminal.
@@ -86,7 +86,7 @@ Two deliberate harness choices:
 | `pip-check.test.mjs` | 7 | pip repos without pip, against `MockPyPI`'s JSON API: pre-commit cooldown judges only the staged addition and `guard ignore cooldown:` clears it; `--json` (`unhashedWarnings`, `conflicting` + `ok`); MCP `check_dependencies` on a pip dir; a mixed package-lock + requirements.txt repo is checked as npm; `guard sbom` / `--spdx` purls + SHA-256; `--extra-index-url` / `--no-binary` refused with exit 2; `guard why` exits 2 |
 | `pip-install.test.mjs` | 5 | `guard install` through real pip + the PyPI index proxy against `MockPyPI` (skipped when `pip` isn't on PATH): the too-fresh version is hidden and pip picks the old wheel; `PIP_EXTRA_INDEX_URL` is stripped; an sdist-only project gets the `--allow-sdist` hint, and with the flag but no one to answer, the scan report + `guard approve` line and nothing recorded; `--no-binary` is refused with `--allow-sdist`; an uncontained approval is refused under `no-container-fallback: fail`; a typosquat name is hidden and `allow:` lets it through |
 | `pip-sdist.test.mjs` | 2 | the boxed sdist trial build, gated on docker AND pip: a clean in-tree-backend sdist needs `guard approve`, then trial-builds in the box and pip installs it into a `--target` dir (`.dist-info` present, approval bound to the sha256) — a newer 2.0.0 with `requires-python: >=3.99` is NOT picked, so the approval key, the trial build and pip's install are all 1.0.0; an `evil` one is convicted by the trace (`203.0.113.1:80`), its approval flips to `denied`, nothing installs. First run builds `depguard-box:4` (~15s here) |
-| `lockgraph.test.mjs` | 22 | `guard why` path lines over fixture lockfiles (pnpm v9 snapshots/peer suffixes/workspace importers, v6, v5 refused by name, yarn classic, Berry); pnpm script approval over a pre-laid `.pnpm` tree — offered vs `onlyBuiltDependencies`-blocked, a symlinked store dir never offered; npm containment — `..` key and symlinked package dir refused, plain + workspace keys offered, no `marker.txt` outside; ambiguous lockfiles (pnpm + npm, shrinkwrap + package-lock) fail closed in check text, `--json` (`{ok:false,error}` on stdout) and install (the logged PATH shim proves no package manager started); a shrinkwrap alone is really checked (an off-registry entry gates). Hardlink-store + approved-symlink box tests auto-skip without docker |
+| `lockgraph.test.mjs` | 24 | `guard why` path lines over fixture lockfiles (pnpm v9 snapshots/peer suffixes/workspace importers, v6, v5 refused by name, yarn classic, Berry); pnpm script approval over a pre-laid `.pnpm` tree — offered vs `onlyBuiltDependencies`-blocked, a symlinked store dir never offered; npm containment — `..` key and symlinked package dir refused, plain + workspace keys offered, no `marker.txt` outside; ambiguous lockfiles (pnpm + npm, shrinkwrap + package-lock) fail closed in check text, `--json` (`{ok:false,error}` on stdout) and install (the logged PATH shim proves no package manager started); a shrinkwrap alone is really checked (an off-registry entry gates); the approval prompt for a cut (>4 KB) command, on a real PTY: 'y' refused until 'v' showed the whole command (tail included). Hardlink-store + approved-symlink box tests auto-skip without docker |
 | `unused.test.mjs` | 6 | `guard unused` text / `--json` / dir arg report exactly `unused-lib`, every other dep listed in `used` with evidence (ESM/CJS/subpath/scoped imports, `@types/node` via a `node:` builtin, a config-referenced eslint plugin and code under `node_modules` never count); `flag: unused` adds the report to `guard check` text + `--json` and never changes exit code or `ok` |
 | `provenance.test.mjs` | 15 | `guard check --json` `provenance[].status` with real recorded npm attestation responses (bundle v0.1/v0.2/v0.3 → `verified`) served by `MockRegistry.attest()`; mutations → `invalid` + exit≠0 (forged SET, replayed tlog entry, moved `integratedTime`, tampered proof), `unlogged` + green under `on-check-error: fail` (no tlog entry, no inclusion proof, unknown mediaType; text mode: the `⚠ provenance unlogged for` stderr line, never the verified line); HTTP 500 → `degraded` (green under warn, red under fail); 404 → `none` |
 
@@ -98,7 +98,9 @@ Two deliberate harness choices:
 `node_modules` trees are built at runtime since the repo ignores them) and
 `shimPath(['pnpm'])`: a PATH whose first dir holds a no-op `pnpm`/`npm` that
 exits 0, so `guard install` runs its real gates + script-approval logic over
-the pre-laid tree. Each suite is gated by `merged('<feature>')`: skipped until
+the pre-laid tree. `guardTTY(GUARD, dir, args, 'v\ny\n')` runs guard under util-linux `script(1)` so
+stdin is a terminal — the one way to reach the interactive approval prompt
+(those tests skip where `script` is missing). Each suite is gated by `merged('<feature>')`: skipped until
 the feature is listed in `MERGED` there; `QA_FEATURES=lockgraph,unused,provenance npm test`
 forces them on against a branch that has the code.
 
