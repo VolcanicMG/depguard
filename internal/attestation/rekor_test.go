@@ -280,7 +280,8 @@ func TestCheckpointAndProofStrictness(t *testing.T) {
 			h := e["inclusionProof"].(map[string]any)["hashes"].([]any)
 			h[0] = "!!"
 		}, StatusDegraded, "hash not base64"},
-		{"logId not base64", func(e map[string]any) { e["logId"] = map[string]any{"keyId": "!!"} }, StatusDegraded, "logId not base64"},
+		// A logId that doesn't decode can't be shown pinned: skipped like any unpinned entry.
+		{"logId not base64", func(e map[string]any) { e["logId"] = map[string]any{"keyId": "!!"} }, StatusUnlogged, "not in the embedded trust root"},
 	}
 	for _, c := range cases {
 		doc := loadFixture(t, f.file)
@@ -364,6 +365,10 @@ func TestMultipleTlogEntries(t *testing.T) {
 	unknownKind := good()
 	unknownKind["canonicalizedBody"] = base64.StdEncoding.EncodeToString([]byte(`{"apiVersion":"0.0.1","kind":"hashedrekord","spec":{}}`))
 	spliced := slsaTlog(loadFixture(t, v02.file)) // genuine, but sigstore@3.0.0's
+	malformedEntry := good()
+	malformedEntry["canonicalizedBody"] = "!!" // pinned, but undecodable
+	badLogID := good()
+	badLogID["logId"] = map[string]any{"keyId": "!!"}
 
 	cases := []struct {
 		name    string
@@ -375,6 +380,11 @@ func TestMultipleTlogEntries(t *testing.T) {
 		{"spliced entry at 0, good one at 1", []any{spliced, good()}, StatusInvalid},
 		{"good one at 0, spliced entry at 1", []any{good(), spliced}, StatusInvalid},
 		{"only unpinned + unknown-kind", []any{unpinned, unknownKind}, StatusUnlogged},
+		{"malformed entry + good one", []any{malformedEntry, good()}, StatusVerified},
+		{"malformed entry + mismatched one", []any{malformedEntry, spliced}, StatusInvalid},
+		{"only a malformed entry", []any{malformedEntry}, StatusDegraded},
+		{"non-base64 logId + good one", []any{badLogID, good()}, StatusVerified},
+		{"only a non-base64 logId", []any{badLogID}, StatusUnlogged},
 	}
 	for _, c := range cases {
 		doc := loadFixture(t, v03.file)
