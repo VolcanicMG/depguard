@@ -103,11 +103,11 @@ func TestRunUncontainedScrubsEnv(t *testing.T) {
 		t.Skip("npm not on PATH")
 	}
 	t.Setenv("GUARD_LEAK_PROBE", "tok-should-not-leak")
-	dir := t.TempDir()
+	proj, dir := pkgUnder(t, "u")
 	writeFile(t, dir, "package.json", `{"name":"u","version":"1.0.0","scripts":{"postinstall":"node mark.js"}}`)
 	writeFile(t, dir, "mark.js", `const fs=require('fs');fs.writeFileSync('marker.txt','ran');fs.writeFileSync('leak.txt',String(process.env.GUARD_LEAK_PROBE||''));`)
 
-	res, err := RunUncontained(dir)
+	res, err := RunUncontained(proj, "node_modules/u")
 	if err != nil {
 		t.Fatalf("RunUncontained: %v (out: %s)", err, res.Output)
 	}
@@ -474,11 +474,11 @@ func TestRunUncontainedBoundsOutput(t *testing.T) {
 	maxScriptOutput = 512
 	defer func() { maxScriptOutput = orig }()
 
-	dir := t.TempDir()
+	proj, dir := pkgUnder(t, "u")
 	writeFile(t, dir, "package.json", `{"name":"u","version":"1.0.0","scripts":{"postinstall":"node flood.js"}}`)
 	writeFile(t, dir, "flood.js", `process.stdout.write("x".repeat(200000));`)
 
-	res, err := RunUncontained(dir)
+	res, err := RunUncontained(proj, "node_modules/u")
 	if err != nil {
 		t.Fatalf("RunUncontained: %v", err)
 	}
@@ -493,9 +493,16 @@ func TestRunUncontainedBoundsOutput(t *testing.T) {
 // Characterizes the npm box invocation exactly as it was before Run's arg
 // assembly moved into runSpec/runArgs: every hardening flag, in order.
 func TestRunArgsNpmUnchanged(t *testing.T) {
-	s := npmSpec("img", false, "/proj", "node_modules/pkg")
+	proj, _ := pkgUnder(t, "pkg")
+	s, err := npmSpec("img", false, proj, "node_modules/pkg")
+	if err != nil {
+		t.Fatal(err)
+	}
 	s.name = "N"
-	got := runArgs(s, "/tmp/sec.json")
+	got, err := runArgs(s, "/tmp/sec.json")
+	if err != nil {
+		t.Fatal(err)
+	}
 	want := []string{
 		"run", "--rm", "--name", "N",
 		"--network", "none",
@@ -508,8 +515,8 @@ func TestRunArgsNpmUnchanged(t *testing.T) {
 		"-e", "npm_config_audit=false",
 		"-e", "npm_config_fund=false",
 		"-e", "CI=true",
-		"-v", "/proj/node_modules:/app/node_modules:ro",
-		"-v", "/proj/node_modules/pkg:/app/node_modules/pkg:rw",
+		"--mount", "type=bind,source=" + proj + "/node_modules,target=/app/node_modules,readonly",
+		"--mount", "type=bind,source=" + proj + "/node_modules/pkg,target=/app/node_modules/pkg",
 		"-w", "/app/node_modules/pkg",
 		"--cap-drop", "ALL",
 		"--security-opt", "no-new-privileges",
@@ -524,10 +531,10 @@ func TestRunArgsNpmUnchanged(t *testing.T) {
 	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
 		t.Errorf("npm args changed:\n got %q\nwant %q", got, want)
 	}
-	if s := npmSpec("img", true, "/proj", "node_modules/pkg"); !strings.HasPrefix(s.script, "exec strace ") {
+	if s, _ := npmSpec("img", true, proj, "node_modules/pkg"); !strings.HasPrefix(s.script, "exec strace ") {
 		t.Error("traced npm run is not wrapped in strace")
 	}
-	if a := runArgs(s, ""); strings.Contains(strings.Join(a, " "), "seccomp=") {
+	if a, _ := runArgs(s, ""); strings.Contains(strings.Join(a, " "), "seccomp=") {
 		t.Error("an empty seccomp path must omit the flag")
 	}
 }
@@ -536,11 +543,15 @@ func TestRunArgsNpmUnchanged(t *testing.T) {
 // index, same hardening as npm, traced through the same strace wrapper.
 func TestRunArgsPyBuild(t *testing.T) {
 	s := pySpec("img", true, "/host/stash", "pkg-1.0.tar.gz")
-	a := strings.Join(runArgs(s, "/tmp/sec.json"), " ")
+	args, err := runArgs(s, "/tmp/sec.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := strings.Join(args, " ")
 	for _, want := range []string{
 		"--network none", "--read-only", "--tmpfs /tmp:size=1g", "--tmpfs /home/node:size=64m",
 		"-e HOME=/home/node", "-e PIP_NO_INDEX=1", "-e PIP_NO_CACHE_DIR=1", "-e PIP_DISABLE_PIP_VERSION_CHECK=1",
-		"-v /host/stash:/stash:ro", "-w /tmp", "--cap-drop ALL", "--security-opt no-new-privileges",
+		"--mount type=bind,source=/host/stash,target=/stash,readonly", "-w /tmp", "--cap-drop ALL", "--security-opt no-new-privileges",
 		"--pids-limit 512", "--security-opt seccomp=/tmp/sec.json",
 		`pip wheel --no-index --find-links /stash --no-deps --no-cache-dir -w /tmp/out "/stash/pkg-1.0.tar.gz"`,
 	} {
@@ -548,7 +559,7 @@ func TestRunArgsPyBuild(t *testing.T) {
 			t.Errorf("py build args missing %q:\n%s", want, a)
 		}
 	}
-	if !strings.HasPrefix(s.script, "exec strace ") || strings.Contains(a, ":rw") {
+	if !strings.HasPrefix(s.script, "exec strace ") || strings.Count(a, "--mount") != strings.Count(a, ",readonly") {
 		t.Errorf("py build must be traced and mount nothing writable: %s", a)
 	}
 }
@@ -570,5 +581,310 @@ func TestRunPyBuildRefusesOddNames(t *testing.T) {
 func TestObsImageHasPip(t *testing.T) {
 	if !strings.Contains(obsDockerfile, "python3-pip") || !strings.Contains(obsDockerfile, "python3-venv") || obsImage != "depguard-box:4" {
 		t.Errorf("obs image recipe/tag: %s %q", obsImage, obsDockerfile)
+	}
+}
+
+// pkgUnder makes <tmp>/node_modules/<name> and returns (project, pkgDir).
+func pkgUnder(t *testing.T, name string) (string, string) {
+	t.Helper()
+	proj := t.TempDir()
+	dir := filepath.Join(proj, "node_modules", name)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return proj, dir
+}
+
+// Lockfile keys are attacker-writable: a key that climbs out with "..", is
+// absolute, isn't under node_modules, or routes through a symlink must never
+// become the rw mount or the uncontained cwd (skeptic #1/#12).
+func TestPkgDirContainment(t *testing.T) {
+	proj, _ := pkgUnder(t, "ok")
+	if err := os.MkdirAll(filepath.Join(proj, "node_modules", "a", "node_modules", "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(proj, "node_modules", "evil")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(proj, "node_modules", "ok"), filepath.Join(proj, "node_modules", "alias")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(proj, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, rel := range []string{"node_modules/ok", "node_modules/a/node_modules/b"} {
+		got, err := PkgDir(proj, rel)
+		if err != nil {
+			t.Errorf("PkgDir(%q) refused a plain package dir: %v", rel, err)
+			continue
+		}
+		if real, _ := filepath.EvalSymlinks(filepath.Join(proj, rel)); got != real {
+			t.Errorf("PkgDir(%q) = %q, want %q", rel, got, real)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(proj, "packages", "web", "node_modules", "@s", "w"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"packages/web/node_modules/@s/w"} { // npm workspace key (Amendment 1)
+		if _, err := PkgDir(proj, rel); err != nil {
+			t.Errorf("PkgDir(%q) refused a workspace package dir: %v", rel, err)
+		}
+	}
+	for _, rel := range []string{
+		"node_modules/../src",                  // climbs out
+		"node_modules/ok/../../src",            // climbs out mid-path
+		"node_modules/ok/..",                   // trailing ..
+		"node_modules/./ok",                    // "." segment
+		"node_modules//ok",                     // empty segment
+		"node_modules/ok/",                     // trailing empty segment
+		`node_modules\ok`,                      // backslash
+		"node_modules/a:b",                     // ':' would rewrite a -v spec
+		"node_modules/a,readonly=0",            // ',' would inject a --mount field
+		"node_modules/.bin",                    // not a package name
+		"src",                                  // not under node_modules
+		"",                                     // the project root itself
+		"node_modules",                         // no package
+		filepath.Join(proj, "node_modules/ok"), // absolute
+		"node_modules/evil",                    // symlink pointing outside
+		"node_modules/alias",                   // symlink, even to an inside dir
+	} {
+		if got, err := PkgDir(proj, rel); err == nil {
+			t.Errorf("PkgDir(%q) = %q, want refusal", rel, got)
+		}
+	}
+}
+
+// A path that can't be expressed as a --mount field is refused, never quoted
+// into a different spec.
+func TestMountArgRefusesSeparators(t *testing.T) {
+	for _, src := range []string{"/p/a,readonly=false", `/p/a"b`, "/p/a\nb"} {
+		if _, err := (mount{src: src, dst: "/x"}).arg(); err == nil {
+			t.Errorf("mount %q accepted", src)
+		}
+	}
+	if a, err := (mount{src: "/p/has:colon", dst: "/x", ro: true}).arg(); err != nil || a != "type=bind,source=/p/has:colon,target=/x,readonly" {
+		t.Errorf("colon path: %q %v", a, err)
+	}
+}
+
+// The uncontained path enforces the same containment: a refused key never
+// gets a shell.
+func TestRunUncontainedRefusesEscape(t *testing.T) {
+	proj := t.TempDir()
+	if _, err := RunUncontained(proj, "node_modules/../"); err == nil {
+		t.Error("RunUncontained ran outside node_modules")
+	}
+}
+
+// pnpm hardlinks package files into its global store: the box must run on
+// fresh inodes so a script writing "its own" file can't rewrite the store copy
+// every other project shares. isolate moves the original aside (the backup)
+// and hands the box a copy; restore brings the untouched original back.
+func TestIsolateBreaksHardlinks(t *testing.T) {
+	proj, dir := pkgUnder(t, "linked")
+	store := filepath.Join(t.TempDir(), "store-index.js")
+	if err := os.WriteFile(store, []byte("pristine"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(store, filepath.Join(dir, "index.js")); err != nil {
+		t.Skipf("hardlinks unsupported here: %v", err)
+	}
+	backup := dir + ".guard-backup"
+	if err := isolate(dir, backup); err != nil {
+		t.Fatalf("isolate: %v", err)
+	}
+	// What the script would do: rewrite its own file in place.
+	if err := os.WriteFile(filepath.Join(dir, "index.js"), []byte("PWNED"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(store); string(b) != "pristine" {
+		t.Fatalf("a write in the box's package dir reached the shared store: %q", b)
+	}
+	if _, err := restore(dir, backup); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(proj, "node_modules", "linked", "index.js")); string(b) != "pristine" {
+		t.Errorf("restore did not bring back the original: %q", b)
+	}
+}
+
+// A failed copy must leave the original exactly where it was.
+func TestIsolatePutsOriginalBackOnCopyFailure(t *testing.T) {
+	_, dir := pkgUnder(t, "p")
+	writeFile(t, dir, "index.js", "orig")
+	backup := dir + ".guard-backup"
+	// A stale backup with a clashing file makes the rename fail up front.
+	if err := os.MkdirAll(backup, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, backup, "stale", "x")
+	if err := isolate(dir, backup); err == nil {
+		t.Fatal("isolate succeeded onto a stale non-empty backup")
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "index.js")); err != nil || string(b) != "orig" {
+		t.Errorf("original disturbed: %q %v", b, err)
+	}
+}
+
+// The copy itself failing (an unreadable file) also puts the original back.
+func TestIsolateRestoresWhenCopyFails(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads mode-000 files")
+	}
+	_, dir := pkgUnder(t, "p")
+	writeFile(t, dir, "index.js", "orig")
+	writeFile(t, dir, "secret", "x")
+	if err := os.Chmod(filepath.Join(dir, "secret"), 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(filepath.Join(dir, "secret"), 0o644)
+	backup := dir + ".guard-backup"
+	if err := isolate(dir, backup); err == nil {
+		t.Fatal("isolate succeeded with an unreadable file")
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "index.js")); err != nil || string(b) != "orig" {
+		t.Errorf("original not put back: %q %v", b, err)
+	}
+	if _, err := os.Stat(backup); !os.IsNotExist(err) {
+		t.Error("backup dir left behind after a failed isolate")
+	}
+}
+
+// S1: a parent's script must not be able to rewrite (or symlink away) a nested
+// dependency before that dependency's own run, so the package's own
+// node_modules is bound read-only over its rw mount; a symlinked one is refused.
+func TestNpmSpecNestedNodeModulesReadOnly(t *testing.T) {
+	proj, dir := pkgUnder(t, "a")
+	if err := os.MkdirAll(filepath.Join(dir, "node_modules", "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s, err := npmSpec("img", false, proj, "node_modules/a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := mount{src: filepath.Join(dir, "node_modules"), dst: "/app/node_modules/a/node_modules", ro: true}
+	if last := s.mounts[len(s.mounts)-1]; last != want {
+		t.Errorf("nested mount = %+v, want %+v", last, want)
+	}
+
+	proj2, dir2 := pkgUnder(t, "a")
+	if err := os.Symlink(t.TempDir(), filepath.Join(dir2, "node_modules")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := npmSpec("img", false, proj2, "node_modules/a"); err == nil {
+		t.Error("a symlinked nested node_modules became a mount source")
+	}
+	proj3, _ := pkgUnder(t, "c")
+	if s, err := npmSpec("img", false, proj3, "node_modules/c"); err != nil || len(s.mounts) != 2 {
+		t.Errorf("no nested node_modules: %d mounts, %v (want the 2 base mounts)", len(s.mounts), err)
+	}
+}
+
+// S1: symlinks are refused at ANY component, final or intermediate.
+func TestPkgDirRefusesIntermediateSymlink(t *testing.T) {
+	proj, dir := pkgUnder(t, "real")
+	if err := os.MkdirAll(filepath.Join(dir, "node_modules", "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(dir, filepath.Join(proj, "node_modules", "a")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PkgDir(proj, "node_modules/a/node_modules/b"); err == nil {
+		t.Error("an intermediate symlink (node_modules/a) was followed")
+	}
+	if _, err := PkgDir(proj, "node_modules/real/node_modules/b"); err != nil {
+		t.Errorf("the real path was refused: %v", err)
+	}
+}
+
+// P2: the fresh copy keeps permission bits (exe stays exe, private stays
+// private, a read-only dir is still filled), recreates symlinks as symlinks
+// instead of copying what they point at, and breaks every hardlink.
+func TestIsolateKeepsModesAndLinks(t *testing.T) {
+	_, dir := pkgUnder(t, "m")
+	writeFile(t, dir, "run.sh", "#!/bin/sh")
+	os.Chmod(filepath.Join(dir, "run.sh"), 0o755)
+	writeFile(t, dir, "private", "x")
+	os.Chmod(filepath.Join(dir, "private"), 0o600)
+	os.MkdirAll(filepath.Join(dir, "ro"), 0o755)
+	writeFile(t, filepath.Join(dir, "ro"), "f", "y")
+	os.Chmod(filepath.Join(dir, "ro"), 0o555)
+	defer os.Chmod(filepath.Join(dir, "ro"), 0o755)
+	secret := filepath.Join(t.TempDir(), "secret")
+	os.WriteFile(secret, []byte("hush"), 0o600)
+	if err := os.Symlink(secret, filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	store := filepath.Join(t.TempDir(), "store")
+	os.WriteFile(store, []byte("pristine"), 0o644)
+	if err := os.Link(store, filepath.Join(dir, "linked.js")); err != nil {
+		t.Skipf("hardlinks unsupported: %v", err)
+	}
+
+	backup := dir + ".guard-backup"
+	if err := isolate(dir, backup); err != nil {
+		t.Fatalf("isolate: %v", err)
+	}
+	defer os.Chmod(filepath.Join(backup, "ro"), 0o755)
+	for name, want := range map[string]os.FileMode{"run.sh": 0o755, "private": 0o600, "ro": 0o555 | os.ModeDir} {
+		if fi, err := os.Lstat(filepath.Join(dir, name)); err != nil || fi.Mode() != want {
+			t.Errorf("%s mode = %v (%v), want %v", name, fi.Mode(), err, want)
+		}
+	}
+	if fi, err := os.Lstat(filepath.Join(dir, "link")); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("symlink was followed instead of recreated: %v %v", fi.Mode(), err)
+	}
+	boxFile, _ := os.Stat(filepath.Join(dir, "linked.js"))
+	storeFile, _ := os.Stat(store)
+	if os.SameFile(boxFile, storeFile) {
+		t.Error("linked.js in the box copy is still the store's inode")
+	}
+	os.WriteFile(filepath.Join(dir, "linked.js"), []byte("PWNED"), 0o644)
+	if b, _ := os.ReadFile(store); string(b) != "pristine" {
+		t.Errorf("store poisoned: %q", b)
+	}
+}
+
+// L-1: the ro tree mount source must be the project's real node_modules, not
+// a symlink docker would resolve on the host.
+func TestNpmSpecRefusesSymlinkedNodeModules(t *testing.T) {
+	real, _ := pkgUnder(t, "pkg")
+	proj := t.TempDir()
+	if err := os.Symlink(filepath.Join(real, "node_modules"), filepath.Join(proj, "node_modules")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := npmSpec("img", false, proj, "node_modules/pkg"); err == nil {
+		t.Error("a symlinked project node_modules became the ro mount source")
+	}
+}
+
+// L-2: an uncontained run also gets a fresh copy, so its writes can't reach
+// the pnpm store through a hardlink.
+func TestRunUncontainedBreaksHardlinks(t *testing.T) {
+	if !hasNpm() {
+		t.Skip("npm not on PATH")
+	}
+	proj, dir := pkgUnder(t, "u")
+	store := filepath.Join(t.TempDir(), "store.js")
+	os.WriteFile(store, []byte("pristine"), 0o644)
+	if err := os.Link(store, filepath.Join(dir, "index.js")); err != nil {
+		t.Skipf("hardlinks unsupported: %v", err)
+	}
+	writeFile(t, dir, "package.json", `{"name":"u","version":"1.0.0","scripts":{"postinstall":"node w.js"}}`)
+	writeFile(t, dir, "w.js", `require('fs').writeFileSync('index.js','PWNED')`)
+	res, err := RunUncontained(proj, "node_modules/u")
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("RunUncontained: %v exit %d %s", err, res.ExitCode, res.Output)
+	}
+	if b, _ := os.ReadFile(store); string(b) != "pristine" {
+		t.Errorf("uncontained write reached the store: %q", b)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "index.js")); string(b) != "PWNED" {
+		t.Errorf("the script's own write was lost: %q", b)
+	}
+	if _, err := os.Stat(dir + ".guard-backup"); !os.IsNotExist(err) {
+		t.Error("backup left behind")
 	}
 }

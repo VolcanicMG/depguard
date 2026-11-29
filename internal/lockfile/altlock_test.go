@@ -1,6 +1,8 @@
 package lockfile
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -388,5 +390,38 @@ func TestParsersCountZeroOnCleanLockfiles(t *testing.T) {
 	yarn := []byte("lodash@^4.17.21:\n  version \"4.17.21\"\n  integrity sha512-abc\n")
 	if _, skipped, err := parseYarn(yarn); err != nil || skipped != 0 {
 		t.Errorf("parseYarn(clean) skipped = %d (err %v), want 0", skipped, err)
+	}
+}
+
+// P1: pnpm keys end up in virtual-store paths, so a traversal in the version
+// or a ".." / slashy name must never parse as a package.
+func TestSplitPnpmKeyRejectsTraversal(t *testing.T) {
+	for _, key := range []string{
+		"/esbuild@1/../../../../home/u", "esbuild@1.0.0/../x", "..@1.0.0", "/../1.0.0",
+		"@scope/..@1.0.0", "a/b/c@1.0.0", "evil@1.0.0;rm", "a@1.0.0\x1b",
+	} {
+		if n, v, ok := splitPnpmKey(key); ok {
+			t.Errorf("splitPnpmKey(%q) = %q, %q; want rejected", key, n, v)
+		}
+	}
+	for key, want := range map[string]string{
+		"/@scope/2fa@1.0.0": "@scope/2fa@1.0.0", "lodash@4.17.21(react@18.2.0)": "lodash@4.17.21",
+		"/react-dom/18.2.0_react@18.2.0": "react-dom@18.2.0", "a@1.0.0-beta.1+build.5": "a@1.0.0-beta.1+build.5",
+	} {
+		if n, v, ok := splitPnpmKey(key); !ok || n+"@"+v != want {
+			t.Errorf("splitPnpmKey(%q) = %q@%q %v, want %q", key, n, v, ok, want)
+		}
+	}
+}
+
+// P1 end to end: a traversal key yields no script entry at all.
+func TestPnpmScriptEntriesIgnoreTraversalKey(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "pnpm-lock.yaml"), []byte("lockfileVersion: '9.0'\n\npackages:\n  ok@1.0.0:\n    resolution: {integrity: sha512-O}\n  '..@1.0.0':\n    resolution: {integrity: sha512-X}\n"), 0o644)
+	os.MkdirAll(filepath.Join(dir, "node_modules/.pnpm/ok@1.0.0/node_modules/ok"), 0o755)
+	os.MkdirAll(filepath.Join(dir, "node_modules/.pnpm/..@1.0.0"), 0o755)
+	got, err := ScriptEntries(dir, "pnpm")
+	if err != nil || len(got) != 1 || got[0].Name != "ok" {
+		t.Errorf("entries = %v, %v; want only ok", got, err)
 	}
 }

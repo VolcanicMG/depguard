@@ -1,17 +1,23 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"depguard/internal/approvals"
 	"depguard/internal/config"
+	"depguard/internal/lockfile"
 	"depguard/internal/registry"
 	"depguard/internal/ui"
 	"depguard/internal/waivers"
@@ -67,12 +73,132 @@ func buildInstall(mgr, sub string, userArgs []string, proxyURL string, ignoreScr
 	case "yarn":
 		// No --registry flag: yarn berry errors on unknown flags, so route via
 		// env only (both generations honor the registry env vars above).
-		return installInvocation{"yarn", withScripts(frozenArgs(sub, userArgs)), regEnv}
+		// YARN_IGNORE_PATH=1: a repo's `yarn-path` must not swap in its own
+		// (unboxed) yarn binary for the one guard vetted.
+		env := append(append([]string{}, regEnv...), "YARN_IGNORE_PATH=1")
+		return installInvocation{"yarn", withScripts(frozenArgs(sub, userArgs)), env}
+	case "yarn-berry":
+		// Berry has no --ignore-scripts (it rejects the flag): scripts go off
+		// through its own setting, in the env so a .yarnrc.yml can't turn
+		// them back on.
+		// YARN_IGNORE_PATH=1 here too: the yarn that runs must be the one
+		// installManager probed, not a repo-committed yarnPath binary.
+		env := append(append([]string{}, regEnv...), "YARN_IGNORE_PATH=1")
+		if ignoreScripts {
+			env = append(env, "YARN_ENABLE_SCRIPTS=false")
+		}
+		args := append([]string{sub}, userArgs...)
+		if sub == "ci" { // berry's frozen install is --immutable
+			args = append(append([]string{"install"}, userArgs...), "--immutable")
+		}
+		return installInvocation{"yarn", args, env}
 	default: // npm
 		args := append([]string{sub}, userArgs...)
 		args = append(args, "--registry="+proxyURL) // CLI flag beats any .npmrc
 		return installInvocation{"npm", withScripts(args), regEnv}
 	}
+}
+
+// yarnVersion asks the yarn BINARY that the install will run what it is —
+// never the repo's yarn.lock, which an attacker writes (a fake __metadata line
+// on a classic yarn would drop --ignore-scripts and run scripts unboxed). It
+// runs in the SAME context as the install (cwd = the repo, so corepack's
+// packageManager pin picks the same yarn; YARN_IGNORE_PATH=1 like the install,
+// so no repo-committed yarnPath binary runs). A var so tests can stub it.
+var yarnVersion = func(dir string) (string, error) {
+	cmd := exec.Command("yarn", "--version")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "YARN_IGNORE_PATH=1")
+	out, err := cmd.Output()
+	return strings.TrimSpace(string(out)), err
+}
+
+// yarnRepoCode lists the yarn code a Berry repo commits and yarn will EXECUTE
+// for the install: each .yarnrc.yml plugin path. (yarnPath, the yarn binary
+// itself, is NOT run: installs carry YARN_IGNORE_PATH=1.) Berry repos
+// routinely commit plugins, so guard says so rather than refusing.
+func yarnRepoCode(dir string) []string {
+	raw, err := os.ReadFile(filepath.Join(dir, ".yarnrc.yml"))
+	if err != nil {
+		return nil
+	}
+	var out []string
+	inPlugins := false
+	for _, ln := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		t := strings.TrimSpace(ln)
+		if ln != "" && ln[0] != ' ' && ln[0] != '-' {
+			inPlugins = strings.HasPrefix(ln, "plugins:")
+		}
+		unq := func(v string) string { return strings.Trim(strings.TrimSpace(v), `'"`) }
+		switch {
+		case inPlugins && strings.HasPrefix(t, "- path:"):
+			out = append(out, unq(strings.TrimPrefix(t, "- path:")))
+		case inPlugins && strings.HasPrefix(t, "path:"):
+			out = append(out, unq(strings.TrimPrefix(t, "path:")))
+		case inPlugins && strings.HasPrefix(t, "- "):
+			out = append(out, unq(strings.TrimPrefix(t, "- ")))
+		}
+	}
+	return out
+}
+
+// installManager refines detectManager's answer for buildInstall: "yarn"
+// becomes "yarn-berry" when the yarn binary is ≥2, whose script switch is an
+// env setting, not a flag. It refuses (fails closed) when it can't be sure
+// which switch turns scripts off: an unknown version; a package.json
+// packageManager pin whose dialect (1 = classic, ≥2 = Berry) disagrees with
+// the probed binary; or a Berry yarn.lock about to be run by a classic yarn
+// (the lockfile can only ever make guard refuse, never relax).
+func installManager(dir, mgr string) (string, error) {
+	if mgr != "yarn" {
+		return mgr, nil
+	}
+	v, err := yarnVersion(dir)
+	n := yarnMajor(v)
+	if err != nil || n < 1 {
+		return "", fmt.Errorf("can't tell which yarn this is (yarn --version: %q, %v) — refusing to install: guard must know how to turn its lifecycle scripts off", printable(v), err)
+	}
+	if pin := yarnPinMajor(dir); pin > 0 && (pin == 1) != (n == 1) {
+		return "", fmt.Errorf("package.json pins yarn %d but yarn %s would run — refusing to install: the two turn lifecycle scripts off differently", pin, printable(v))
+	}
+	if n == 1 {
+		raw, _ := os.ReadFile(filepath.Join(dir, "yarn.lock"))
+		if bytes.HasPrefix(raw, []byte("__metadata:")) || bytes.Contains(raw, []byte("\n__metadata:")) {
+			return "", fmt.Errorf("yarn.lock is the Berry format but yarn %s (classic) would run — refusing to install", printable(v))
+		}
+		return "yarn", nil
+	}
+	return "yarn-berry", nil
+}
+
+// yarnMajor parses "4.5.1" → 4, or -1.
+func yarnMajor(v string) int {
+	major, _, _ := strings.Cut(strings.TrimSpace(v), ".")
+	n, err := strconv.Atoi(major)
+	if err != nil {
+		return -1
+	}
+	return n
+}
+
+// yarnPinMajor is the major of a package.json "packageManager": "yarn@N…" pin,
+// or 0 when there is none (or it isn't yarn).
+func yarnPinMajor(dir string) int {
+	b, err := os.ReadFile(filepath.Join(dir, "package.json"))
+	if err != nil {
+		return 0
+	}
+	var pkg struct {
+		PackageManager string `json:"packageManager"`
+	}
+	if json.Unmarshal(b, &pkg) != nil {
+		return 0
+	}
+	v, ok := strings.CutPrefix(pkg.PackageManager, "yarn@")
+	if !ok {
+		return 0
+	}
+	return max(yarnMajor(v), 0)
 }
 
 // frozenArgs builds [subcmd, userArgs...] for pnpm/yarn, mapping the npm-style
@@ -104,13 +230,27 @@ func cmdInstall(npmCmd string, npmArgs []string) error {
 	}
 
 	// Detect the package manager from the lockfile so pnpm/yarn installs route
-	// through the SAME ephemeral proxy as npm (§5). guard install used to be
-	// npm-only at install time; now all three are cooldown-filtered. The boxed
-	// lifecycle-script approval flow (§7–§8) stays npm-only — see the note after
-	// the install.
+	// through the SAME ephemeral proxy as npm (§5): all three are
+	// cooldown-filtered; npm and pnpm also get boxed script approval (§7–§8).
+	// Two node lockfiles: the manager would install one while the gates vet
+	// another. Fail before anything resolves.
+	if err := lockfile.Ambiguous(dir); err != nil {
+		return err
+	}
 	mgr := detectManager(dir)
 	if mgr == "pip" {
 		return installPip(dir, cfg, npmCmd, npmArgs)
+	}
+	// Which yarn (classic vs Berry) is decided by the binary, before anything
+	// resolves: the two turn scripts off differently.
+	imgr, err := installManager(dir, mgr)
+	if err != nil {
+		return err
+	}
+	if imgr == "yarn-berry" {
+		for _, p := range yarnRepoCode(dir) {
+			fmt.Fprintf(os.Stderr, "guard: %s this repo runs its own yarn code %s: repo code, UNBOXED (guard can't contain the package manager itself)\n", ui.Warn(), printable(p))
+		}
 	}
 	// Waivers feed both the proxy's OSV filter and the post-install gates.
 	wf, err := waivers.Load(dir)
@@ -130,10 +270,11 @@ func cmdInstall(npmCmd string, npmArgs []string) error {
 	// as env vars (yarn, which rejects an unknown --registry flag on berry but
 	// honors YARN_NPM_REGISTRY_SERVER / YARN_REGISTRY over its rc), so a
 	// repo-level registry setting can't route around the filter on any manager.
-	inv := buildInstall(mgr, npmCmd, npmArgs, proxy.URL(), cfg.IgnoreScripts)
+	inv := buildInstall(imgr, npmCmd, npmArgs, proxy.URL(), cfg.IgnoreScripts)
 	pm := exec.Command(inv.name, inv.args...)
 	pm.Stdout, pm.Stderr, pm.Stdin = os.Stdout, os.Stderr, os.Stdin
 	pm.Env = append(os.Environ(), inv.env...)
+	installStart := time.Now()
 	npmErr := pm.Run()
 
 	// 3. Tell the human what the filter hid and why — even when npm failed,
@@ -160,27 +301,21 @@ func cmdInstall(npmCmd string, npmArgs []string) error {
 		return err
 	}
 
-	// 5. Script-bearing packages: detect → approve → box (§7, §8). This reads
-	// package-lock.json to enumerate packages, so it's npm-only; under pnpm/yarn
-	// scripts simply stayed disabled (--ignore-scripts above) and the lockfile
-	// re-check below still runs over all three managers.
-	if cfg.IgnoreScripts && mgr == "npm" {
-		if err := handleScripts(dir, cfg, appr); err != nil {
+	// 5. Script-bearing packages: detect → approve → box (§7, §8). npm and pnpm
+	// enumerate their real package dirs (lockfile.ScriptEntries); yarn is
+	// deferred and says so. The lockfile re-check above already
+	// ran over all three managers.
+	if cfg.IgnoreScripts {
+		if err := handleScripts(dir, mgr, cfg, appr, installStart); err != nil {
 			return err
 		}
 		// The ROOT project's own lifecycle scripts were also skipped by
 		// --ignore-scripts, but they're the user's own committed code — the
 		// thing depguard exists to protect, not protect against. Run them so
 		// husky/patch-package-style setups keep working.
-		if err := runRootScripts(dir); err != nil {
+		if err := runRootScripts(dir, mgr); err != nil {
 			return err
 		}
-	} else if cfg.IgnoreScripts && mgr != "npm" {
-		fmt.Fprintf(os.Stderr,
-			"guard: %s install ran with lifecycle scripts disabled. Boxed script\n"+
-				"       approval is npm-only for now — if a dependency's postinstall is\n"+
-				"       genuinely needed, review and run it manually. Lockfile re-checked below.\n",
-			mgr)
 	}
 
 	return nil

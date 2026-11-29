@@ -83,14 +83,22 @@ func (f *File) Get(pkgAtVersion string) (Entry, bool) {
 }
 
 // Set records a decision for the tarball identified by integrity (pass "" when
-// the lockfile records none); call Save to persist.
-func (f *File) Set(pkgAtVersion string, d Decision, note, integrity string) {
+// the lockfile records none); call Save to persist. It reports whether it
+// recorded anything: an UNBOUND decision never replaces a BOUND one — an
+// unbound entry applies to any bytes, so letting it overwrite (say, via a
+// hashless bundled copy prompting under the same name@version) would erase the
+// binding to the reviewed tarball.
+func (f *File) Set(pkgAtVersion string, d Decision, note, integrity string) bool {
+	if cur, ok := f.Packages[pkgAtVersion]; ok && integrity == "" && cur.Integrity != "" {
+		return false
+	}
 	f.Packages[pkgAtVersion] = Entry{
 		Decision:  d,
 		Date:      time.Now().UTC().Format(time.RFC3339),
 		Note:      note,
 		Integrity: integrity,
 	}
+	return true
 }
 
 // Bind fills in the tarball binding on an entry that has none — the legacy

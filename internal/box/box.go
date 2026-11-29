@@ -13,7 +13,9 @@ package box
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -22,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"depguard/internal/lockfile"
 	"depguard/internal/trace"
 )
 
@@ -386,6 +389,128 @@ func restore(pkgDir, backupDir string) (keepBackup bool, err error) {
 	return false, nil
 }
 
+// PkgDir resolves a lockfile-relative package path to the directory a script
+// may run in, or refuses it. The path comes from an attacker-writable lockfile
+// key, so it must match the plain package-path grammar (lockfile.ValidPath:
+// (<seg>/)*node_modules/<npm-name>, no "."/".."/empty segment, no \ : ,) and
+// every component under the project root must be a real directory — Lstat'd,
+// never a symlink. Anything else could aim the rw mount (or an uncontained run)
+// outside the dependency tree.
+func PkgDir(projectDir, relPath string) (string, error) {
+	if !lockfile.ValidPath(relPath) {
+		return "", fmt.Errorf("refusing script dir %q: not a plain node_modules package path", relPath)
+	}
+	root, err := filepath.EvalSymlinks(projectDir)
+	if err != nil {
+		return "", err
+	}
+	cur := root
+	for _, seg := range strings.Split(relPath, "/") {
+		cur = filepath.Join(cur, seg)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			return "", err // includes not-exist: not unpacked here
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("refusing script dir %q: %s is a symlink", relPath, cur)
+		}
+		if !fi.IsDir() {
+			return "", fmt.Errorf("refusing script dir %q: %s is not a directory", relPath, cur)
+		}
+	}
+	return cur, nil
+}
+
+// isolate moves pkgDir aside to backupDir and puts a fresh copy (new inodes)
+// back in its place, on EVERY run, before the rw mount: the backup keeps the
+// original bytes for restore, and the copy is what the script may write. A
+// pnpm package's files are hardlinks into the machine-wide store, so an
+// O_TRUNC/append through one would poison every project. On a failed copy the
+// original is put back.
+func isolate(pkgDir, backupDir string) error {
+	if err := os.Rename(pkgDir, backupDir); err != nil {
+		return fmt.Errorf("pre-run backup: %w", err)
+	}
+	if err := copyTree(pkgDir, backupDir); err != nil {
+		_, rerr := restore(pkgDir, backupDir)
+		return errors.Join(fmt.Errorf("pre-run copy: %w", err), rerr)
+	}
+	return nil
+}
+
+// copyTree copies src to a NEW dst, never following a symlink: regular files
+// get fresh inodes with their permission bits kept, symlinks are recreated as
+// symlinks, directories keep their mode (applied last, so a read-only dir can
+// still be filled). Anything else (device, socket, fifo) is refused.
+func copyTree(dst, src string) error {
+	type dirMode struct {
+		path string
+		mode fs.FileMode
+	}
+	var dirs []dirMode
+	err := filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(src, path)
+		to := filepath.Join(dst, rel)
+		info, err := d.Info() // Lstat semantics: WalkDir never follows links
+		if err != nil {
+			return err
+		}
+		switch m := info.Mode(); {
+		case m.IsDir():
+			dirs = append(dirs, dirMode{to, m.Perm()})
+			return os.Mkdir(to, 0o700)
+		case m&fs.ModeSymlink != 0:
+			target, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			return os.Symlink(target, to)
+		case m.IsRegular():
+			return copyFile(to, path, info)
+		default:
+			return fmt.Errorf("%s: unsupported file type %v", rel, m.Type())
+		}
+	})
+	if err != nil {
+		return err
+	}
+	for i := len(dirs) - 1; i >= 0; i-- { // deepest first
+		if err := os.Chmod(dirs[i].path, dirs[i].mode); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// copyFile copies the regular file src (as Lstat'd into want) to a new dst.
+// The opened file must be the one that was Lstat'd: a path swapped for a
+// symlink in between is refused rather than followed.
+func copyFile(dst, src string, want fs.FileInfo) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	if got, err := in.Stat(); err != nil || !os.SameFile(got, want) {
+		return fmt.Errorf("%s changed while being copied", src)
+	}
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	return os.Chmod(dst, want.Mode().Perm()) // exact bits, not umask-filtered
+}
+
 // Run executes the package's install scripts inside the sealed container,
 // under syscall observation when the strace image is available.
 // projectDir is the repo root; relPath is the package's lockfile path
@@ -403,17 +528,24 @@ func restore(pkgDir, backupDir string) (keepBackup bool, err error) {
 // for a run we could not fully OBSERVE (untraced-boxed: fail) — not because the
 // script misbehaved, but because we can't say that it didn't.
 func Run(runtime, image string, traced, strict bool, projectDir, relPath string) (Result, error) {
-	pkgDir := filepath.Join(projectDir, relPath)
-	before, err := snapshot(pkgDir)
+	pkgDir, err := PkgDir(projectDir, relPath)
 	if err != nil {
 		return Result{}, err
 	}
 
 	// Pre-run backup as a SIBLING (same filesystem → atomic rename restore).
 	// This is what makes "discard the output" real rather than aspirational.
+	// The ORIGINAL is moved aside and the box gets a fresh copy, so the rw
+	// mount never holds an inode shared with anything else (pnpm hardlinks
+	// package files into its global store).
 	backupDir := pkgDir + ".guard-backup"
-	if err := os.CopyFS(backupDir, os.DirFS(pkgDir)); err != nil {
-		return Result{}, fmt.Errorf("pre-run backup: %w", err)
+	if err := isolate(pkgDir, backupDir); err != nil {
+		return Result{}, err
+	}
+	before, err := snapshot(pkgDir)
+	if err != nil {
+		_, rerr := restore(pkgDir, backupDir)
+		return Result{}, errors.Join(err, rerr)
 	}
 	keepBackup := false
 	defer func() {
@@ -424,7 +556,13 @@ func Run(runtime, image string, traced, strict bool, projectDir, relPath string)
 		}
 	}()
 
-	res, traceTruncated, err := execBox(runtime, npmSpec(image, traced, projectDir, relPath), traced)
+	spec, err := npmSpec(image, traced, projectDir, relPath)
+	if err != nil {
+		keep, rerr := restore(pkgDir, backupDir)
+		keepBackup = keep
+		return Result{}, errors.Join(err, rerr)
+	}
+	res, traceTruncated, err := execBox(runtime, spec, traced)
 	if err != nil {
 		return res, err
 	}
@@ -471,7 +609,7 @@ type runSpec struct {
 	name    string   // container name, so a timed-out run can be force-removed
 	tmpfs   []string // --tmpfs values
 	env     []string // -e values
-	mounts  []string // -v values
+	mounts  []mount
 	workdir string
 	image   string
 	script  string // already wrapped by tracedScript when traced
@@ -479,7 +617,13 @@ type runSpec struct {
 
 // npmSpec is the install-script run: the project's node_modules read-only (for
 // sibling resolution) and only the package's own dir writable.
-func npmSpec(image string, traced bool, projectDir, relPath string) runSpec {
+//
+// The package's OWN nested node_modules is bound read-only over the rw mount:
+// entries run in path order, so without it a parent's script could swap a
+// nested dependency's dir for a symlink to a host path before that dependency's
+// own run mounts it (or rewrite the dependency's install script). A nested
+// node_modules that is itself a symlink is refused outright.
+func npmSpec(image string, traced bool, projectDir, relPath string) (runSpec, error) {
 	pkgDir := filepath.Join(projectDir, relPath)
 	// Keep the node_modules dir name in the container path so Node's
 	// upward require() resolution finds siblings naturally.
@@ -506,7 +650,7 @@ func npmSpec(image string, traced bool, projectDir, relPath string) runSpec {
 	if traced {
 		script = tracedScript(script)
 	}
-	return runSpec{
+	spec := runSpec{
 		name:  containerName(),
 		tmpfs: []string{"/tmp:size=512m", "/home/node:size=64m"}, // npm wants a writable HOME for its cache
 		env: []string{
@@ -520,17 +664,33 @@ func npmSpec(image string, traced bool, projectDir, relPath string) runSpec {
 			"npm_config_fund=false",
 			"CI=true",
 		},
-		mounts: []string{
+		mounts: []mount{
 			// Whole dep tree readable (sibling resolution), nothing else.
-			filepath.Join(projectDir, "node_modules") + ":/app/node_modules:ro",
+			{src: filepath.Join(projectDir, "node_modules"), dst: "/app/node_modules", ro: true},
 			// The nested rw bind overrides the ro parent for this one subtree:
 			// the script can only write its own package.
-			pkgDir + ":" + workDir + ":rw",
+			{src: pkgDir, dst: workDir},
 		},
 		workdir: workDir,
 		image:   image,
 		script:  script,
 	}
+	// The ro tree mount must be the project's own node_modules, never a
+	// symlink docker would resolve on the host.
+	if fi, err := os.Lstat(filepath.Join(projectDir, "node_modules")); err != nil || !fi.IsDir() {
+		return runSpec{}, fmt.Errorf("refusing to run %s: the project's node_modules is not a plain directory", relPath)
+	}
+	nested := filepath.Join(pkgDir, "node_modules")
+	switch fi, err := os.Lstat(nested); {
+	case os.IsNotExist(err):
+	case err != nil:
+		return runSpec{}, err
+	case !fi.IsDir(): // a symlink or file: never a mount source
+		return runSpec{}, fmt.Errorf("refusing to run %s: its node_modules is not a plain directory", relPath)
+	default:
+		spec.mounts = append(spec.mounts, mount{src: nested, dst: workDir + "/node_modules", ro: true})
+	}
+	return spec, nil
 }
 
 // sdistNameRe is the only sdist filename shape guard hands to the box: it lands
@@ -556,11 +716,31 @@ func pySpec(image string, traced bool, stashDir, sdistName string) runSpec {
 			"PIP_NO_INDEX=1",
 			"PIP_FIND_LINKS=/stash", // build-isolation installs see the stash too
 		},
-		mounts:  []string{stashDir + ":/stash:ro"},
+		mounts:  []mount{{src: stashDir, dst: "/stash", ro: true}},
 		workdir: "/tmp",
 		image:   image,
 		script:  script,
 	}
+}
+
+// mount is one bind mount, rendered as --mount (never a "-v src:dst:mode"
+// string, where a ':' in a path rewrites the spec).
+type mount struct {
+	src, dst string
+	ro       bool
+}
+
+// arg renders the --mount value, refusing paths that carry a --mount field
+// separator (it is CSV: ',' and '"' would inject fields).
+func (m mount) arg() (string, error) {
+	if strings.ContainsAny(m.src+m.dst, ",\"\n\r") {
+		return "", fmt.Errorf("refusing mount %q: path contains a mount-spec separator", m.src)
+	}
+	a := "type=bind,source=" + m.src + ",target=" + m.dst
+	if m.ro {
+		a += ",readonly"
+	}
+	return a, nil
 }
 
 func containerName() string {
@@ -570,7 +750,7 @@ func containerName() string {
 // runArgs assembles the `docker run` argv for a spec: the spec's own pieces
 // inside the fixed hardening. seccompPath "" omits the profile (fail open on a
 // non-critical extra — the cage still holds without it).
-func runArgs(s runSpec, seccompPath string) []string {
+func runArgs(s runSpec, seccompPath string) ([]string, error) {
 	args := []string{
 		"run", "--rm", "--name", s.name,
 		"--network", "none", // no phone line
@@ -583,7 +763,11 @@ func runArgs(s runSpec, seccompPath string) []string {
 		args = append(args, "-e", e)
 	}
 	for _, m := range s.mounts {
-		args = append(args, "-v", m)
+		a, err := m.arg()
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, "--mount", a)
 	}
 	args = append(args,
 		"-w", s.workdir,
@@ -599,7 +783,7 @@ func runArgs(s runSpec, seccompPath string) []string {
 	if seccompPath != "" {
 		args = append(args, "--security-opt", "seccomp="+seccompPath)
 	}
-	return append(args, s.image, "sh", "-c", s.script)
+	return append(args, s.image, "sh", "-c", s.script), nil
 }
 
 // execBox runs one spec under the wall-clock kill with bounded sinks and returns
@@ -610,7 +794,11 @@ func execBox(runtime string, s runSpec, traced bool) (res Result, traceTruncated
 	// own. On timeout the docker CLI is killed and the --rm container torn down.
 	ctx, cancel := context.WithTimeout(context.Background(), boxTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, runtime, runArgs(s, ensureSeccompProfile())...)
+	args, err := runArgs(s, ensureSeccompProfile())
+	if err != nil {
+		return Result{}, false, err
+	}
+	cmd := exec.CommandContext(ctx, runtime, args...)
 	// Both sinks are BOUNDED: a script that prints forever must not grow guard's
 	// heap without limit. When untraced there is no separate trace stream, so
 	// stdout and stderr both land in the output buffer as before.
@@ -701,7 +889,19 @@ func scrubbedEnv() []string {
 // Even uncontained, the environment is scrubbed to the minimum a build needs:
 // the human approved running the script, not handing it every API token
 // sitting in their shell environment.
-func RunUncontained(pkgDir string) (Result, error) {
+//
+// It runs on a fresh copy too (isolate): an uncontained script writing its own
+// files must not write through pnpm's store hardlinks into every project.
+func RunUncontained(projectDir, relPath string) (Result, error) {
+	pkgDir, err := PkgDir(projectDir, relPath)
+	if err != nil {
+		return Result{}, err
+	}
+	backupDir := pkgDir + ".guard-backup"
+	if err := isolate(pkgDir, backupDir); err != nil {
+		return Result{}, err
+	}
+	defer os.RemoveAll(backupDir) // the originals; the run's output stays
 	cmd := exec.Command("sh", "-c",
 		`for s in preinstall install postinstall; do npm run "$s" --if-present --foreground-scripts || exit $?; done`)
 	cmd.Dir = pkgDir

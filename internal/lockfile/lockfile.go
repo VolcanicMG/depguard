@@ -1,10 +1,12 @@
-// Package lockfile reads package-lock.json — depguard's source of truth for
+// Package lockfile reads the project's lockfile (package-lock.json,
+// pnpm-lock.yaml, yarn.lock, requirements.txt) — depguard's source of truth for
 // "what is actually installed" (DESIGN.md §10). No external database tracks
 // projects; the lockfile is already version-controlled state.
 package lockfile
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -98,17 +100,24 @@ func InstalledPaths(dir string) ([]Entry, error) {
 //
 // It auto-detects the lockfile: package-lock.json (npm), then pnpm-lock.yaml,
 // then yarn.lock, then requirements.txt (pip). The check path
-// (advisory/cooldown/integrity) thus covers all four; `guard install` itself remains npm-shaped because it
-// shells out to npm.
+// (advisory/cooldown/integrity) thus covers all four. Per-ref snapshots go
+// through the same InstalledAt/parseNamed, so they cover all four too. Script
+// approval enumerates by manager instead: see ScriptEntries.
 func Installed(dir string) ([]Pkg, error) {
 	pkgs, _, err := InstalledAt(dir, "")
 	return pkgs, err
 }
 
 // lockfileNames is the search order for "which lockfile does this project use".
-// ponytail: first match wins, so a repo with a node lockfile AND requirements.txt
-// is checked as npm only; a per-ecosystem multi-lockfile scan is the upgrade.
-var lockfileNames = []string{"package-lock.json", "pnpm-lock.yaml", "yarn.lock", "requirements.txt"}
+// Two NODE lockfiles fail closed (ErrAmbiguous). ponytail: a node lockfile AND
+// requirements.txt is checked as npm only; a per-ecosystem scan is the upgrade.
+// The first four entries must stay the node lockfiles (nodeLockfiles).
+var lockfileNames = []string{"npm-shrinkwrap.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "requirements.txt"}
+
+// nodeLockfiles are lockfileNames' node entries. npm-shrinkwrap.json is one:
+// npm installs from it IN PREFERENCE to package-lock.json, so a gate that
+// ignored it would vet a file the install never read.
+var nodeLockfiles = lockfileNames[:4]
 
 // InstalledAt is Installed for a specific git ref: "" reads the WORKING TREE,
 // ":" reads the index (what a commit would contain), and a sha reads that
@@ -129,17 +138,54 @@ func InstalledAt(dir, ref string) (pkgs []Pkg, skipped int, err error) {
 			return nil, 0, rerr
 		}
 	}
+	var found []string
+	var first []byte
 	for _, name := range lockfileNames {
-		raw, found, rerr := readLockfile(dir, ref, name)
+		raw, ok, rerr := readLockfile(dir, ref, name)
 		if rerr != nil {
 			return nil, 0, rerr // a real failure — never mistake it for "no deps"
 		}
-		if !found {
+		if !ok {
 			continue
 		}
-		return parseNamed(name, raw)
+		if name == "requirements.txt" && len(found) > 0 {
+			break // a node lockfile wins over requirements.txt (see lockfileNames)
+		}
+		if found = append(found, name); len(found) == 1 {
+			first = raw
+		}
 	}
-	return nil, 0, os.ErrNotExist // no recognized lockfile — callers treat as "nothing to check"
+	switch len(found) {
+	case 0:
+		return nil, 0, os.ErrNotExist // no recognized lockfile — callers treat as "nothing to check"
+	case 1:
+		return parseNamed(found[0], first)
+	}
+	return nil, 0, ambiguous(found)
+}
+
+// ErrAmbiguous: more than one node lockfile. The install reads one (by the
+// manager's own detection) while the gates would read another, so a benign
+// package-lock.json beside a poisoned pnpm-lock.yaml would vet the wrong file.
+var ErrAmbiguous = errors.New("ambiguous lockfiles")
+
+func ambiguous(names []string) error {
+	return fmt.Errorf("%w: %s — keep exactly one (installs and every check must read the same file)", ErrAmbiguous, strings.Join(names, ", "))
+}
+
+// Ambiguous returns ErrAmbiguous (naming the files) when the working tree holds
+// more than one node lockfile, else nil. install/ci call it before resolving.
+func Ambiguous(dir string) error {
+	var found []string
+	for _, name := range nodeLockfiles {
+		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
+			found = append(found, name)
+		}
+	}
+	if len(found) > 1 {
+		return ambiguous(found)
+	}
+	return nil
 }
 
 // readLockfile reads one lockfile from the working tree (ref "") or from git.
@@ -371,13 +417,30 @@ func dedupePkgs(in []Pkg) []Pkg {
 	return out
 }
 
-// parse reads and flattens the lockfile's packages map.
+// parse reads and flattens the npm lockfile's packages map.
 func parse(dir string) ([]Entry, error) {
-	raw, err := os.ReadFile(filepath.Join(dir, "package-lock.json"))
+	name, err := npmLockName(dir)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, name))
 	if err != nil {
 		return nil, err
 	}
 	return parseBytes(raw)
+}
+
+// npmLockName is the npm lockfile npm itself would install from:
+// npm-shrinkwrap.json when present, else package-lock.json. Two node
+// lockfiles are ErrAmbiguous, never a silent pick.
+func npmLockName(dir string) (string, error) {
+	if err := Ambiguous(dir); err != nil {
+		return "", err
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "npm-shrinkwrap.json")); err == nil {
+		return "npm-shrinkwrap.json", nil
+	}
+	return "package-lock.json", nil
 }
 
 // parseBytes flattens raw lockfile JSON into entries.
