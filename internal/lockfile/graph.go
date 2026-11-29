@@ -120,24 +120,22 @@ func npmGraph(raw []byte) (*Graph, error) {
 	return g, nil
 }
 
-// pathBudget caps the edges Paths may walk in one call: a hostile cyclic graph
-// can still make the walk explode, so it stops with what it found. A var so a
-// test can trip it cheaply.
+// pathBudget caps the edges Paths may scan in one call, so a hostile graph
+// (dense, cyclic) can't make `guard why` hang: past it the search stops and
+// says so. A var so a test can trip it cheaply.
 var pathBudget = 1_000_000
 
 // Paths returns dependency paths from a direct (root) dependency down to
-// target, each path a name slice like ["express", "body-parser", "qs"],
-// shortest first within each root, roots in sorted order. maxPaths caps the
-// result (0 = no cap). An empty result means target isn't reachable from any
-// root (not installed, or only present as an unreferenced entry).
+// target, each path a name slice like ["express", "body-parser", "qs"].
 //
-// It never walks a node that cannot reach target (a reverse reachability set
-// computed first), and walks depth-first, so every step heads toward an
-// answer: an unreachable target costs one pass over the edges, and a capped
-// query costs about maxPaths × depth instead of every simple path in the graph
-// (the old breadth-first walk enumerated all of them — exponential on a dense
-// crafted DAG).
-func (g *Graph) Paths(target string, maxPaths int) [][]string {
+// The SHORTEST path through every root comes first (one breadth-first search
+// per root with parent pointers, roots in sorted order), then further paths
+// (depth-first, each root's shortest first). maxPaths caps the result (0 = no
+// cap). Only nodes that can reach target are ever walked (a reverse pass
+// first), and every edge scanned is charged to pathBudget; truncated reports
+// that the budget ran out, so an empty result then means "unknown", not
+// "unreachable".
+func (g *Graph) Paths(target string, maxPaths int) (paths [][]string, truncated bool) {
 	rev := map[string][]string{}
 	for from, tos := range g.Edges {
 		for to := range tos {
@@ -161,53 +159,101 @@ func (g *Graph) Paths(target string, maxPaths int) [][]string {
 	}
 	sort.Strings(roots) // deterministic output
 
-	var out [][]string
-	full := func() bool { return maxPaths > 0 && len(out) >= maxPaths }
 	budget := pathBudget
-	for _, root := range roots {
-		if root == target {
-			out = append(out, []string{root})
-			if full() {
-				return out
+	// kids lists n's children that can reach target, sorted, charging every
+	// edge scanned; ok=false once the budget is gone.
+	kids := func(n string) (out []string, ok bool) {
+		for k := range g.Edges[n] {
+			if budget--; budget < 0 {
+				truncated = true
+				return nil, false
 			}
+			if reaches[k] {
+				out = append(out, k)
+			}
+		}
+		sort.Strings(out)
+		return out, true
+	}
+	full := func() bool { return maxPaths > 0 && len(paths) >= maxPaths }
+
+	// Phase 1: the shortest path through each root.
+	first := map[string]string{}
+	for _, root := range roots {
+		if full() || truncated {
+			return paths, truncated
+		}
+		if root == target {
+			paths = append(paths, []string{root})
 			continue
 		}
-		from := len(out)
+		parent := map[string]string{root: ""}
+		found := false
+		for q := []string{root}; len(q) > 0 && !found; q = q[1:] {
+			ks, ok := kids(q[0])
+			if !ok {
+				return paths, true
+			}
+			for _, k := range ks {
+				if _, seen := parent[k]; seen {
+					continue
+				}
+				parent[k] = q[0]
+				if k == target {
+					found = true
+					break
+				}
+				q = append(q, k)
+			}
+		}
+		var p []string
+		for n := target; n != ""; n = parent[n] {
+			p = append([]string{n}, p...)
+		}
+		paths = append(paths, p)
+		first[root] = strings.Join(p, "\x00")
+	}
+
+	// Phase 2: further paths, depth-first (each step heads toward target).
+	for _, root := range roots {
+		if root == target {
+			continue
+		}
+		from := len(paths)
 		var walk func(path []string) bool // true = stop everything
 		walk = func(path []string) bool {
-			kids := make([]string, 0, len(g.Edges[path[len(path)-1]]))
-			for k := range g.Edges[path[len(path)-1]] {
-				if reaches[k] && !inPath(path, k) { // cycle guard
-					kids = append(kids, k)
-				}
+			ks, ok := kids(path[len(path)-1])
+			if !ok {
+				return true
 			}
-			sort.Strings(kids)
-			for _, k := range kids {
-				if budget--; budget < 0 {
-					return true
+			for _, k := range ks {
+				if inPath(path, k) { // cycle guard
+					continue
 				}
 				next := append(append([]string{}, path...), k)
-				if k == target {
-					out = append(out, next)
-					if full() {
+				if k != target {
+					if walk(next) {
 						return true
 					}
 					continue
 				}
-				if walk(next) {
+				if strings.Join(next, "\x00") == first[root] {
+					continue // already shown in phase 1
+				}
+				if paths = append(paths, next); full() {
 					return true
 				}
 			}
 			return false
 		}
-		stop := walk([]string{root})
-		mine := out[from:]
-		sort.SliceStable(mine, func(i, j int) bool { return len(mine[i]) < len(mine[j]) })
+		stop := full() || walk([]string{root})
+		extra := paths[from:]
+		sort.SliceStable(extra, func(i, j int) bool { return len(extra[i]) < len(extra[j]) })
 		if stop {
 			break
 		}
 	}
-	return out
+	return paths, truncated
 }
 
 // inPath reports whether name already appears in path (cycle guard).
@@ -233,3 +279,7 @@ func (g *Graph) SortedVersions(name string) []string {
 	sort.Strings(out)
 	return out
 }
+
+// SetPathBudgetForTest swaps pathBudget and returns the old value (tests only:
+// the root package's why tests need to trip it).
+func SetPathBudgetForTest(n int) int { old := pathBudget; pathBudget = n; return old }

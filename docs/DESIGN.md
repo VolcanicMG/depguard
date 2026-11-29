@@ -1045,7 +1045,9 @@ Five capabilities added in one pass:
  GUARD WHY (internal/lockfile graph, guard why <pkg>)
    → reconstructs the lockfile's parent->child graph and prints the path(s)
      from a direct dependency down to a transitive one — triage for "what pulled
-     this in?". v1.4.0: all node formats — package-lock, pnpm v6 + v9 (edges
+     this in?". The shortest path through each direct dep is shown first; the
+     search is budgeted per edge, and a hostile/dense graph ends in an explicit
+     "search limit hit — partial" (never a false "orphaned"). v1.4.0: all node formats — package-lock, pnpm v6 + v9 (edges
      from v9's snapshots:), yarn classic (roots from package.json) and berry
      (roots from its workspace entries). Only pnpm lockfileVersion 6.x and 9.x
      are read; v5 or anything unknown is refused with an explicit "unsupported

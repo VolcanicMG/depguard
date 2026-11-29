@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -56,7 +57,7 @@ func TestPathsTransitive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	paths := g.Paths("qs", 0)
+	paths, _ := g.Paths("qs", 0)
 	// qs is reachable two ways: express→qs and express→body-parser→qs.
 	want := map[string]bool{
 		"express › qs":               true,
@@ -74,7 +75,7 @@ func TestPathsTransitive(t *testing.T) {
 func TestPathsDirectDep(t *testing.T) {
 	g, _ := BuildGraph(writeLock(t, sampleLock), "npm")
 	// lodash is direct: it's a root, and its only path is the root-only one.
-	paths := g.Paths("lodash", 0)
+	paths, _ := g.Paths("lodash", 0)
 	if len(paths) != 1 || len(paths[0]) != 1 || paths[0][0] != "lodash" {
 		t.Errorf("lodash paths = %v, want [[lodash]]", paths)
 	}
@@ -82,7 +83,7 @@ func TestPathsDirectDep(t *testing.T) {
 
 func TestPathsMaxCap(t *testing.T) {
 	g, _ := BuildGraph(writeLock(t, sampleLock), "npm")
-	if got := g.Paths("qs", 1); len(got) != 1 {
+	if got, _ := g.Paths("qs", 1); len(got) != 1 {
 		t.Errorf("maxPaths=1 returned %d paths, want 1", len(got))
 	}
 }
@@ -134,19 +135,77 @@ func layered(d, w int) *Graph {
 func TestPathsDenseDAGBounded(t *testing.T) {
 	g := layered(25, 2)
 	start := time.Now()
-	if p := g.Paths("absent", 20); len(p) != 0 {
+	if p, _ := g.Paths("absent", 20); len(p) != 0 {
 		t.Errorf("unreachable target returned %d paths", len(p))
 	}
-	if p := g.Paths("bottom", 20); len(p) != 20 {
+	if p, _ := g.Paths("bottom", 20); len(p) != 20 {
 		t.Errorf("capped reachable: %d paths, want 20", len(p))
 	}
 	orig := pathBudget
 	pathBudget = 10_000
 	defer func() { pathBudget = orig }()
-	if p := g.Paths("bottom", 0); len(p) == 0 {
-		t.Error("--all under the budget found nothing")
+	if p, tr := g.Paths("bottom", 0); len(p) == 0 || !tr {
+		t.Errorf("--all under a small budget: %d paths, truncated=%v (want some, truncated)", len(p), tr)
 	}
 	if d := time.Since(start); d > time.Second {
 		t.Errorf("dense DAG took %v", d)
+	}
+}
+
+// M-3 (reviewer repro): a long branch sorted first (a→b→m00..m29→t) must not
+// hide the short one (a→z→t) — the shortest path per root always comes first.
+func TestPathsShortestFirst(t *testing.T) {
+	g := newGraph()
+	g.Roots["a"] = true
+	g.addEdge("a", "b")
+	prev := "b"
+	for i := 0; i < 30; i++ {
+		n := fmt.Sprintf("m%02d", i)
+		g.addEdge(prev, n)
+		// a second rung per level makes the long branch exponential
+		alt := n + "x"
+		g.addEdge(prev, alt)
+		g.addEdge(alt, n)
+		prev = n
+	}
+	g.addEdge(prev, "t")
+	g.addEdge("a", "z")
+	g.addEdge("z", "t")
+	start := time.Now()
+	p, _ := g.Paths("t", 20)
+	if len(p) == 0 || strings.Join(p[0], "›") != "a›z›t" {
+		t.Fatalf("first path = %v, want a›z›t", p[:min(1, len(p))])
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("took %v", d)
+	}
+}
+
+// M-3: a 200-clique between the root and the target still answers fast with
+// the 2-hop path first.
+func TestPathsCliqueFast(t *testing.T) {
+	g := newGraph()
+	g.Roots["R"] = true
+	var nodes []string
+	for i := 0; i < 200; i++ {
+		nodes = append(nodes, fmt.Sprintf("c%03d", i))
+	}
+	nodes = append(nodes, "zz")
+	for _, a := range nodes {
+		g.addEdge("R", a)
+		for _, b := range nodes {
+			if a != b {
+				g.addEdge(a, b)
+			}
+		}
+	}
+	g.addEdge("zz", "target")
+	start := time.Now()
+	p, _ := g.Paths("target", 20)
+	if len(p) == 0 || strings.Join(p[0], "›") != "R›zz›target" {
+		t.Fatalf("first path = %v, want R›zz›target", p[:min(1, len(p))])
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("200-clique took %v", d)
 	}
 }

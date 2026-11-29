@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"depguard/internal/lockfile"
 )
 
 // whyLock: root → express → body-parser → qs, express → qs; lodash direct.
@@ -102,5 +104,21 @@ snapshots:
 	os.WriteFile(filepath.Join(v5, "pnpm-lock.yaml"), []byte("lockfileVersion: 5.4\n\npackages:\n  /qs/6.11.0:\n    dev: false\n"), 0o644)
 	if _, err := runWhy(t, v5, "qs"); err == nil || !strings.Contains(err.Error(), "unsupported pnpm-lock.yaml lockfileVersion 5") {
 		t.Errorf("pnpm v5 why: err = %v", err)
+	}
+}
+
+// M-3: when the search budget runs out, why says "partial" and never calls a
+// present package orphaned.
+func TestCmdWhyTruncatedNeverOrphaned(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "package-lock.json"), []byte(whyLock), 0o644)
+	orig := lockfile.SetPathBudgetForTest(1)
+	defer lockfile.SetPathBudgetForTest(orig)
+	got, err := runWhy(t, dir, "qs", "--all")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(got, "orphaned") || !strings.Contains(got, "search limit hit") {
+		t.Errorf("truncated why output:\n%s", got)
 	}
 }

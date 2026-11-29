@@ -24,7 +24,8 @@ func graphFrom(t *testing.T, manager string, files map[string]string) (*Graph, e
 // pathStrings renders Paths as "a › b" strings, sorted, for comparison.
 func pathStrings(g *Graph, target string) []string {
 	var out []string
-	for _, p := range g.Paths(target, 0) {
+	all, _ := g.Paths(target, 0)
+	for _, p := range all {
 		out = append(out, strings.Join(p, " › "))
 	}
 	sort.Strings(out)

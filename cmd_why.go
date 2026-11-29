@@ -77,15 +77,22 @@ func cmdWhy(args []string) error {
 	// Only multi-hop paths are interesting; the root-only path restates the
 	// "direct dependency" line above.
 	var shown [][]string
-	for _, p := range g.Paths(target, maxPaths) {
+	all, truncated := g.Paths(target, maxPaths)
+	for _, p := range all {
 		if len(p) > 1 {
 			shown = append(shown, p)
 		}
 	}
+	partial := func() {
+		if truncated {
+			fmt.Printf("  %s\n", ui.Dim("(search limit hit — partial results; the graph is unusually dense)"))
+		}
+	}
 	if len(shown) == 0 {
-		if !g.Roots[target] {
+		if !g.Roots[target] && !truncated {
 			fmt.Printf("  %s present but not reachable from any direct dependency (orphaned lockfile entry)\n", ui.Dim("•"))
 		}
+		partial()
 		return nil
 	}
 	fmt.Printf("  pulled in by:\n")
@@ -95,5 +102,6 @@ func cmdWhy(args []string) error {
 	if maxPaths > 0 && len(shown) >= maxPaths {
 		fmt.Printf("  %s\n", ui.Dim(fmt.Sprintf("(showing first %d paths — run with --all for every path)", maxPaths)))
 	}
+	partial()
 	return nil
 }
