@@ -62,7 +62,7 @@ func handleScripts(dir, manager string, cfg config.Config, appr *approvals.File)
 		pkgDir, err := box.PkgDir(dir, e.Path)
 		if err != nil {
 			if !os.IsNotExist(err) {
-				fmt.Fprintf(os.Stderr, "guard: %s@%s — %v — its scripts will not run\n", e.Name, e.Version, err)
+				fmt.Fprintf(os.Stderr, "guard: %s — %v — its scripts will not run\n", printable(e.Name+"@"+e.Version), err)
 			}
 			continue // not unpacked (optional dep for another platform, etc.)
 		}
@@ -82,6 +82,12 @@ func handleScripts(dir, manager string, cfg config.Config, appr *approvals.File)
 		}
 
 		key := e.Name + "@" + e.Version
+		if printable(key) != key {
+			// ESC/CR/bidi in a lockfile name or version would reach the terminal
+			// in every message below: refuse rather than sanitize each one.
+			fmt.Fprintf(os.Stderr, "guard: %s — lockfile name/version carries control characters — its scripts will not run\n", printable(key))
+			continue
+		}
 		if allowBuild != nil && !allowBuild(e.Name) {
 			// pnpm itself would not have built this one: depguard only narrows.
 			notAllowed = append(notAllowed, key)
@@ -210,19 +216,23 @@ func printScanReport(key string, rep scanner.Report, sdist bool) {
 	if sdist {
 		what = "a source build (setup.py / build backend)"
 	}
-	fmt.Printf("\n── %s wants to run %s ──\n", key, what)
+	// Everything shown here is package-controlled: control/bidi bytes are
+	// stripped (they could repaint a hostile command as a benign one) and the
+	// WHOLE command is shown, wrapped — a payload behind a long harmless prefix
+	// must be visible at the yes/no.
+	fmt.Printf("\n── %s wants to run %s ──\n", printable(key), what)
 	phases := make([]string, 0, len(rep.Scripts))
 	for phase := range rep.Scripts {
 		phases = append(phases, phase)
 	}
 	sort.Strings(phases) // stable order; map iteration is random
 	for _, phase := range phases {
-		fmt.Printf("   %s: %s\n", phase, truncate(rep.Scripts[phase], 80))
+		fmt.Printf("   %s: %s\n", printable(phase), wrapIndent(printable(rep.Scripts[phase]), 76, "      "))
 	}
 	if len(rep.Findings) > 0 {
 		fmt.Println("   static scan:")
 		for _, f := range rep.Findings {
-			fmt.Printf("     [%s] %s (%s)\n", f.Severity, f.What, f.Where)
+			fmt.Printf("     [%s] %s (%s)\n", f.Severity, printable(f.What), printable(f.Where))
 		}
 	} else {
 		fmt.Println("   static scan: no capability flags")
@@ -462,4 +472,21 @@ func yamlTopList(raw []byte, key string) (list []string, ok bool) {
 		}
 	}
 	return list, ok
+}
+
+// wrapIndent hard-wraps s every width bytes (runes kept whole), continuing each
+// further line with indent. Hard, not word, wrapping: a shell command's
+// spacing is part of what the human is judging.
+func wrapIndent(s string, width int, indent string) string {
+	var b strings.Builder
+	n := 0
+	for _, r := range s {
+		if n == width {
+			b.WriteString("\n" + indent)
+			n = 0
+		}
+		b.WriteRune(r)
+		n++
+	}
+	return b.String()
 }
