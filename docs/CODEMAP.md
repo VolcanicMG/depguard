@@ -22,6 +22,7 @@ Companion to [DESIGN.md](DESIGN.md) (the *why*) and [README.md](../README.md) (t
  ├── cmd_init.go / cmd_clean.go / cmd_prewarm.go / cmd_scan.go / cmd_why.go / cmd_sbom.go
  │                               one file per command: init (+ detectManager), clean, prewarm, scan, why, sbom
  ├── cmd_waivers.go              approve / ignore / allow / secret-add (+ validWaiverID)
+ ├── cmd_unused.go               `guard unused` + the opt-in check row (unusedFindings/printUnused) + status row
  ├── cmd_status.go / cmd_config.go   `guard status` rows, `guard config`
  ├── provenance_cli.go          `guard status` trust-root row (embedded Sigstore root age) + provenance clean paths (none: no cache)
  ├── util.go                     shared helpers: stdinIsTTY, promptYN, truncate, tail, progressPrinter
@@ -59,6 +60,11 @@ Companion to [DESIGN.md](DESIGN.md) (the *why*) and [README.md](../README.md) (t
  │                               FindOutgoing = files added/modified in the commits
  │                               a push transmits (pre-push), vs secret-paths globs
  │   ├── license/license.go      license-deny/allow gate on installed deps' SPDX ids
+ │   ├── unused/unused.go        declared-but-unused deps: bounded Lstat walk (no symlinks,
+ │                               regular files, size/count caps), script bins, tool-config
+ │                               shorthands, @types; unused/sources.go = scripts/bins, tool
+ │                               configs, @types; unused/jsscan.go = comment/string-aware
+ │                               import finder (tokenizer, not a parser); open_*.go = no-follow open
  │   ├── advisory/osv.go         OSV.dev known-bad feed client (Check = batch ids;
  │   │                           Severities = per-vuln detail for tiering; Blocks;
  │   │                           BlockingVersions = severity-tiered resolve-time filter, all ids/version)
@@ -286,6 +292,7 @@ the shared history.
 | Build-provenance verification | `attestation/attestation.go` — `verifyOne` (DSSE, then `sigstore.VerifyTlog` for the Rekor entry (no evidence → `StatusUnlogged`), then Fulcio chain at the logged time + `VerifySCT`) then `bindStatement` (digest bind + signer↔source repo via `githubRepoPath`); gated by `flag: provenance`, wired in `gates.go` `checkProvenance` |
 | License-policy gate | `license/license.go` (SPDX deny/allow); wired in `gates.go` `checkLicenses` |
 | SBOM output (CycloneDX / SPDX) | `sbom/sbom.go`; `cmd_sbom.go` `cmdSbom` |
+| `guard unused` heuristics (what counts as "used") | `unused/jsscan.go` `findImports` (code); `unused/sources.go` `manifestUses` (scripts/bins, `knownBins`), `configKind` + `configCandidates` (tool configs), `typesUses` (@types); walk + caps (`max*` vars) in `unused/unused.go` |
 | `guard why` dependency graph | `lockfile/graph.go` (`BuildGraph` / `Paths`); `cmd_why.go` `cmdWhy` |
 | Another lockfile format | `lockfile/altlock.go` + dispatch in `lockfile.go` `parseNamed`; set `Pkg.FromRegistry` if the format omits tarball URLs, `Pkg.Ecosystem` if it isn't npm |
 | pip / requirements.txt behavior | parser `lockfile/requirements.go`; PyPI lookups `freshness.go` (`pypiPublishTime`/`pypiLatestSafe`); `config.RegistryFor`; install filter `registry/pypi.go`; `cmd_init.go` `detectManager` ("pip"), `cmd_install.go` `installPip` / `buildInstall("pip")` / `pipEnv`, ecosystem gates in `cmdCheck`/`gatherCheck`/`installGates`/`checkLockfileIntegrity` |

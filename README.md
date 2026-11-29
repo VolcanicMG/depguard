@@ -245,6 +245,10 @@ Code input box), otherwise a terminal. CI always keeps the strict block.
 | Build-provenance attestation | a published Sigstore/SLSA attestation that fails to verify (DSSE signature, Fulcio cert chain, tarball-digest binding, or a signer identity that doesn't belong to the GitHub source repo it claims), or whose Rekor transparency-log entry or CT timestamp (SCT) is forged, replayed from another artifact, or logged outside the cert's validity window — i.e. a tampered or impersonated provenance claim. Non-GitHub sources report *not bound*, not tampered; a bundle with no transparency-log evidence reports *unlogged* (shown, never blocking, never "verified") (`flag: [provenance]`) |
 | Maintainer-change | publisher changes / long-dormancy republishes on installed versions — the account-takeover fingerprint |
 
+`flag: [unused]` adds a report-only line to `guard check` listing declared deps nothing
+imports, runs or configures (`guard unused` on demand). Not a defense — fewer deps is
+less attack surface. Off by default (it walks the source tree); never gates.
+
 **Which lockfile gets checked.** Not the working tree — what git is about to act
 on. The hook shim passes `--hook=` (and `--remote=`), and every lockfile gate
 (advisories, integrity, licenses, provenance, cooldown) reads that snapshot: at
@@ -307,6 +311,7 @@ guard check [--all] [--json] [--confirm] [--quiet] [--hook=pre-commit|pre-push]
                                      #   reads git's ref lines on stdin and checks the OUTGOING commits
 guard scan <dir> [--json]            # static-scan one package dir (scripts, caps, injection)
 guard why <pkg> [--all]              # which direct dep(s) pull a package in (npm lockfile; not pip)
+guard unused [--json] [dir]          # declared deps nothing imports/runs/configures (report only)
 guard sbom [--spdx]                  # write an SBOM (CycloneDX, or SPDX) to stdout
 
 # ── Decisions & waivers ────────────────────────────────────
@@ -319,7 +324,7 @@ guard secret-add <pattern>...        # append a file/dir pattern to secret-paths
 guard config [get | set <k> <v>]     # show or edit .guardrc policy
 guard prewarm                        # build the sandbox image now so the first boxed run isn't slow
 guard clean [--image]                # sweep stray containers + run artifacts (--image reclaims the image)
-guard mcp                            # MCP server over stdio (tools: scan_package, check_dependencies)
+guard mcp                            # MCP server over stdio (tools: scan_package, check_dependencies, find_unused_dependencies)
 ```
 
 </details>
@@ -331,9 +336,10 @@ respects `NO_COLOR`.
 
 ## Use it from your AI agent (MCP)
 
-`guard mcp` runs depguard as an MCP server over stdio, exposing two vetting tools —
-`scan_package` (static-scan a package directory) and `check_dependencies` (full
-lockfile check: OSV advisories + cooldown + integrity). Your AI coding agent vets
+`guard mcp` runs depguard as an MCP server over stdio, exposing three read-only tools —
+`scan_package` (static-scan a package directory), `check_dependencies` (full
+lockfile check: OSV advisories + cooldown + integrity) and `find_unused_dependencies`
+(declared deps nothing uses, with evidence — report only). Your AI coding agent vets
 dependencies through the **same engine** as the CLI.
 
 ```sh

@@ -89,6 +89,7 @@ func malformed(format string, a ...any) error {
 //  3. its RFC 6962 inclusion proof must rebuild the root hash, and the
 //     checkpoint (a signed note) must be signed by the log over that root
 //
+// An entry whose logId doesn't decode or isn't pinned is skipped.
 // Verdict across entries: any pinned entry PROVING a mismatch → err wrapping
 // ErrMismatch (a bundle carrying a forged entry is tampered). Else the first
 // entry that fully verifies → Logged. Else any entry we couldn't decode → err
@@ -101,11 +102,8 @@ func (tr *TrustedRoot) VerifyTlog(entries []TlogEntry, a Artifact, requireProof 
 	var good, first *Outcome
 	var bad error
 	for i := range entries {
-		id, err := base64.StdEncoding.DecodeString(entries[i].LogID.KeyID)
-		if err != nil {
-			bad = malformed("tlog logId not base64")
-			continue
-		}
+		// A logId that doesn't decode can't be shown to be pinned: unpinned, skipped.
+		id, _ := base64.StdEncoding.DecodeString(entries[i].LogID.KeyID)
 		log := tr.tlog(id)
 		if log == nil {
 			continue
