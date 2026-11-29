@@ -1165,8 +1165,13 @@ Named here so they are choices, not oversights:
   corepack's `packageManager` field are repo-controlled, so `guard install` in such a
   repo runs a manager binary the repo chose, on the host, outside the box. depguard
   boxes lifecycle scripts, not the package manager itself; review those two fields
-  in an untrusted repo before installing. Scripts are disabled via
-  `--ignore-scripts` / `YARN_ENABLE_SCRIPTS=false` either way.
+  in an untrusted repo before installing. Scripts are disabled either way, chosen
+  by the yarn binary actually on PATH (never by the lockfile): classic 1.x gets
+  `--ignore-scripts` plus `YARN_IGNORE_PATH=1` (so a committed `yarn-path` is not
+  run); Berry gets `YARN_ENABLE_SCRIPTS=false`. Berry repos normally commit
+  `yarnPath` (`.yarn/releases/*.cjs`) and may load plugins, which is repo code
+  running unboxed at `guard install`; guard prints a notice naming it rather than
+  refusing, since refusing would break most Berry repos.
 
 ## 11g. Unused dependencies (guard unused)
 
