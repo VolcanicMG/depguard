@@ -209,7 +209,7 @@ What pip gets in this version:
   `--find-links`/`-f`, `--no-index` — they route around the proxy; set `pypi:` instead.
 - `--no-binary` / `--only-binary=:none:` are refused: without `--allow-sdist` they'd skip
   the review; with it guard decides which packages may build from source.
-- No provenance, maintainer or license checks for pip yet; `guard why` is npm-only.
+- No provenance, maintainer or license checks for pip yet; `guard why` reads node lockfiles only.
 - **Generate the file with hashes:** `pip-compile --generate-hashes` (pip-tools). Only
   exact pins (`name==version`) are checked; ranges, `-e`, paths, VCS/URL requirements
   and `-r`/`-c` includes are counted as skipped and reported (gate under
@@ -512,7 +512,10 @@ fire: `node demo/run.mjs` ([demo/README.md](../demo/README.md)).
 | Hook blocks an urgent push | `GUARD_SKIP=1 git push` (this push only; CI still enforces) |
 | `unknown key "…" (ignored)` warning | a misspelt `.guardrc` key — fix the spelling |
 | `ignore-scripts …: expected true or false` | a typo'd bool fails closed by design; correct the value |
-| pnpm / yarn project | `guard install` proxies all three managers (auto-detected); boxed **script approval** is npm-only, so under pnpm/yarn scripts stay disabled and the lockfile is re-checked |
+| pnpm / yarn project | `guard install` proxies all three managers (auto-detected); boxed **script approval** covers npm, pnpm and yarn classic. Under yarn Berry scripts stay disabled. Root-project scripts aren't replayed under pnpm/yarn — run them with `pnpm run` / `yarn run` |
+| pnpm: "build scripts pnpm's policy does not allow" | guard only runs what pnpm would: list the package in `onlyBuiltDependencies` (`pnpm approve-builds`), then re-run `guard install` |
+| pnpm/yarn: "has no integrity hash … re-review" every install | the lockfile entry has nothing to bind an approval to (tarball/git dep) — guard fails closed. Non-interactive runs skip it; vet it and run it by hand, or depend on a registry version |
+| `refusing script dir …` | a lockfile key pointed outside `node_modules` or through a symlink — guard won't run it. Regenerate the lockfile and look at who edited it |
 | Waiver isn't suppressing | it may have **expired** (`guard ignore --list` shows EXPIRED) or the package version changed (re-waive the new `name@version`) |
 | pnpm repo suddenly reports `unhashed:` / `off-registry:` | expected on first `guard check` after upgrading: pnpm entries previously reached NEITHER integrity gate (pnpm records no tarball URL, so both loops skipped them). Review the findings — a missing hash is real — then `guard ignore unhashed:<name>@<version>` / `off-registry:<name>@<version>` for reviewed ones |
 | Private registry / mirror flags off-registry pnpm entries | a pnpm `resolution: {tarball: …}` is now host-checked against `.guardrc` `registry:`. Point `registry:` at your mirror, add the scope to `allow:`, or waive with `guard ignore off-registry:<name>@<version>` |

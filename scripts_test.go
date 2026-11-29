@@ -1,8 +1,10 @@
 package main
 
 import (
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"depguard/internal/approvals"
@@ -72,5 +74,294 @@ func TestRunApprovedUncontainedBlockedByPolicy(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, rel, "marker.txt")); !os.IsNotExist(err) {
 		t.Error("an approved-uncontained script RAN under no-container-fallback: fail")
+	}
+}
+
+// ─── characterization: today's npm approval flow (pinned before pnpm/yarn) ───
+
+// captureStd runs fn with os.Stdout and os.Stderr redirected, returning both.
+func captureStd(t *testing.T, fn func()) (stdout, stderr string) {
+	t.Helper()
+	oldOut, oldErr := os.Stdout, os.Stderr
+	ro, wo, _ := os.Pipe()
+	re, we, _ := os.Pipe()
+	os.Stdout, os.Stderr = wo, we
+	outc, errc := make(chan string), make(chan string)
+	go func() { b, _ := io.ReadAll(ro); outc <- string(b) }()
+	go func() { b, _ := io.ReadAll(re); errc <- string(b) }()
+	defer func() { os.Stdout, os.Stderr = oldOut, oldErr }()
+	fn()
+	wo.Close()
+	we.Close()
+	return <-outc, <-errc
+}
+
+// npmScriptProject lays down a package-lock + node_modules/<name> with a
+// postinstall, so handleScripts has exactly one script-bearing entry.
+func npmScriptProject(t *testing.T, name, integrity string) string {
+	t.Helper()
+	dir := t.TempDir()
+	makeScriptPkg(t, dir, name)
+	lock := `{"lockfileVersion":3,"packages":{"":{"name":"r"},"node_modules/` + name +
+		`":{"version":"1.0.0","resolved":"https://registry.npmjs.org/x.tgz","integrity":"` + integrity + `"}}}`
+	if err := os.WriteFile(filepath.Join(dir, "package-lock.json"), []byte(lock), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// No lockfile → nothing to do, no error.
+func TestHandleScriptsNoLockfile(t *testing.T) {
+	appr, _ := approvals.Load(t.TempDir())
+	if err := handleScripts(t.TempDir(), "npm", config.Config{}, appr); err != nil {
+		t.Fatalf("handleScripts without a lockfile: %v", err)
+	}
+}
+
+// Non-interactive + unknown package: never decided for the human — listed as
+// skipped, nothing runs, nothing recorded.
+func TestHandleScriptsNonInteractiveSkipsUnknown(t *testing.T) {
+	t.Setenv("PATH", "") // no container runtime
+	dir := npmScriptProject(t, "newpkg", "sha512-A")
+	appr, _ := approvals.Load(dir)
+	_, stderr := captureStd(t, func() {
+		if err := handleScripts(dir, "npm", config.Config{}, appr); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if !strings.Contains(stderr, "1 package(s) want install scripts but no one was here to approve") ||
+		!strings.Contains(stderr, "newpkg@1.0.0") {
+		t.Errorf("skip report missing:\n%s", stderr)
+	}
+	if _, ok := appr.Get("newpkg@1.0.0"); ok {
+		t.Error("a non-interactive run recorded a decision")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "node_modules/newpkg/marker.txt")); !os.IsNotExist(err) {
+		t.Error("an unapproved script ran")
+	}
+}
+
+// A denial is honored without prompting.
+func TestHandleScriptsDeniedSkips(t *testing.T) {
+	t.Setenv("PATH", "")
+	dir := npmScriptProject(t, "badpkg", "sha512-A")
+	appr, _ := approvals.Load(dir)
+	appr.Set("badpkg@1.0.0", approvals.Denied, "", "sha512-A")
+	_, stderr := captureStd(t, func() { _ = handleScripts(dir, "npm", config.Config{}, appr) })
+	if !strings.Contains(stderr, "badpkg@1.0.0 — scripts denied previously, skipping") {
+		t.Errorf("denial not reported:\n%s", stderr)
+	}
+}
+
+// A changed tarball voids the approval: re-review (here: non-interactive skip).
+func TestHandleScriptsIntegrityChangeReprompts(t *testing.T) {
+	t.Setenv("PATH", "")
+	dir := npmScriptProject(t, "movedpkg", "sha512-NEW")
+	appr, _ := approvals.Load(dir)
+	appr.Set("movedpkg@1.0.0", approvals.ApprovedBoxed, "", "sha512-OLD")
+	_, stderr := captureStd(t, func() { _ = handleScripts(dir, "npm", config.Config{}, appr) })
+	if !strings.Contains(stderr, "approval for movedpkg@1.0.0 was for a different tarball (integrity changed) — re-review") ||
+		!strings.Contains(stderr, "no one was here to approve") {
+		t.Errorf("integrity change not re-reviewed:\n%s", stderr)
+	}
+}
+
+// A legacy unbound approval gets bound to the lockfile integrity on first run
+// (saved), and an approved-boxed script with no runtime is skipped, not run bare.
+func TestHandleScriptsBindsLegacyApproval(t *testing.T) {
+	t.Setenv("PATH", "")
+	dir := npmScriptProject(t, "oldpkg", "sha512-B")
+	appr, _ := approvals.Load(dir)
+	appr.Set("oldpkg@1.0.0", approvals.ApprovedBoxed, "", "")
+	_, stderr := captureStd(t, func() {
+		if err := handleScripts(dir, "npm", config.Config{}, appr); err != nil {
+			t.Fatal(err)
+		}
+	})
+	reloaded, _ := approvals.Load(dir)
+	if e, _ := reloaded.Get("oldpkg@1.0.0"); e.Integrity != "sha512-B" || e.Note != approvals.AutoBoundNote {
+		t.Errorf("legacy approval not bound: %+v", e)
+	}
+	if !strings.Contains(stderr, "approved for BOXED runs only and no container runtime is available") {
+		t.Errorf("boxed-without-runtime skip not reported:\n%s", stderr)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "node_modules/oldpkg/marker.txt")); !os.IsNotExist(err) {
+		t.Error("approved-boxed script ran with no runtime")
+	}
+}
+
+// A lockfile key that climbs out of node_modules (or routes through a symlink)
+// is refused before its package.json is even read: nothing runs, it's reported.
+func TestHandleScriptsRefusesEscapingKey(t *testing.T) {
+	t.Setenv("PATH", "")
+	dir := t.TempDir()
+	makeScriptPkg(t, dir, "real")
+	// "src" sits OUTSIDE node_modules but carries a script.
+	makeScriptPkg(t, dir, "../src")
+	outside := t.TempDir()
+	makeScriptPkg(t, outside, "x")
+	if err := os.Symlink(filepath.Join(outside, "node_modules", "x"), filepath.Join(dir, "node_modules", "link")); err != nil {
+		t.Fatal(err)
+	}
+	lock := `{"lockfileVersion":3,"packages":{"":{"name":"r"},` +
+		`"node_modules/../src":{"version":"1.0.0","integrity":"sha512-A"},` +
+		`"node_modules/link":{"version":"1.0.0","integrity":"sha512-B"}}}`
+	if err := os.WriteFile(filepath.Join(dir, "package-lock.json"), []byte(lock), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	appr, _ := approvals.Load(dir)
+	appr.Set("src@1.0.0", approvals.ApprovedUncontained, "", "sha512-A")
+	appr.Set("link@1.0.0", approvals.ApprovedUncontained, "", "sha512-B")
+	_, stderr := captureStd(t, func() {
+		if err := handleScripts(dir, "npm", config.Config{}, appr); err != nil {
+			t.Fatal(err)
+		}
+	})
+	for _, k := range []string{"src@1.0.0", "link@1.0.0"} {
+		if !strings.Contains(stderr, k+" — refusing script dir") {
+			t.Errorf("%s not refused:\n%s", k, stderr)
+		}
+	}
+	if strings.Contains(stderr, "no one was here to approve") {
+		t.Errorf("refused entries reached the approval flow:\n%s", stderr)
+	}
+}
+
+// ─── pnpm / yarn ─────────────────────────────────────────────────────────────
+
+// pnpmScriptProject: one script-bearing package in pnpm's virtual store.
+func pnpmScriptProject(t *testing.T, resolution, pkgJSON string) string {
+	t.Helper()
+	dir := t.TempDir()
+	makeScriptPkg(t, dir, ".pnpm/esb@1.0.0/node_modules/esb")
+	// makeScriptPkg names the package by its path; give it its real identity.
+	if err := os.WriteFile(filepath.Join(dir, "node_modules/.pnpm/esb@1.0.0/node_modules/esb/package.json"),
+		[]byte(`{"name":"esb","version":"1.0.0","scripts":{"postinstall":"node mark.js"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lock := "lockfileVersion: '9.0'\n\npackages:\n  esb@1.0.0:\n    resolution: " + resolution + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "pnpm-lock.yaml"), []byte(lock), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "package.json"), []byte(pkgJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// A pnpm package its policy allows reaches the approval flow by its REAL
+// virtual-store dir (non-interactive → listed, not run).
+func TestHandleScriptsPnpmReachesApproval(t *testing.T) {
+	t.Setenv("PATH", "")
+	dir := pnpmScriptProject(t, "{integrity: sha512-E}", `{"pnpm":{"onlyBuiltDependencies":["esb"]}}`)
+	appr, _ := approvals.Load(dir)
+	_, stderr := captureStd(t, func() {
+		if err := handleScripts(dir, "pnpm", config.Config{}, appr); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if !strings.Contains(stderr, "no one was here to approve") || !strings.Contains(stderr, "esb@1.0.0") {
+		t.Errorf("pnpm script package not surfaced:\n%s", stderr)
+	}
+}
+
+// pnpm ≥10 with no onlyBuiltDependencies builds nothing: depguard must not
+// run (or even ask about) what pnpm itself would have skipped.
+func TestHandleScriptsPnpmPolicyNarrows(t *testing.T) {
+	t.Setenv("PATH", "")
+	dir := pnpmScriptProject(t, "{integrity: sha512-E}", `{"packageManager":"pnpm@10.4.0"}`)
+	appr, _ := approvals.Load(dir)
+	appr.Set("esb@1.0.0", approvals.ApprovedUncontained, "", "sha512-E")
+	_, stderr := captureStd(t, func() {
+		if err := handleScripts(dir, "pnpm", config.Config{}, appr); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if !strings.Contains(stderr, "pnpm's policy does not allow") || strings.Contains(stderr, "UNCONTAINED") {
+		t.Errorf("pnpm policy not respected:\n%s", stderr)
+	}
+}
+
+// No integrity in the lockfile → an existing approval can't be trusted: it
+// re-prompts (here: non-interactive skip) instead of running.
+func TestHandleScriptsPnpmNoHashFailsClosed(t *testing.T) {
+	t.Setenv("PATH", "")
+	dir := pnpmScriptProject(t, "{tarball: https://example.com/esb.tgz}", `{"pnpm":{"onlyBuiltDependencies":["esb"]}}`)
+	appr, _ := approvals.Load(dir)
+	appr.Set("esb@1.0.0", approvals.ApprovedUncontained, "", "")
+	_, stderr := captureStd(t, func() {
+		if err := handleScripts(dir, "pnpm", config.Config{}, appr); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if !strings.Contains(stderr, "esb@1.0.0 has no integrity hash") || !strings.Contains(stderr, "no one was here to approve") {
+		t.Errorf("hashless approval was trusted:\n%s", stderr)
+	}
+}
+
+func TestHandleScriptsYarnBerryDeferred(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "yarn.lock"), []byte("__metadata:\n  version: 8\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	appr, _ := approvals.Load(dir)
+	_, stderr := captureStd(t, func() {
+		if err := handleScripts(dir, "yarn", config.Config{}, appr); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if !strings.Contains(stderr, "does not support yarn Berry") {
+		t.Errorf("berry deferral not explained:\n%s", stderr)
+	}
+}
+
+func TestPnpmBuildPolicy(t *testing.T) {
+	orig := pnpmVersion
+	defer func() { pnpmVersion = orig }()
+	cases := []struct {
+		name, pkgJSON, workspace, pathVer string
+		want                              map[string]bool
+	}{
+		{"list in package.json", `{"pnpm":{"onlyBuiltDependencies":["a"]}}`, "", "9.0.0", map[string]bool{"a": true, "b": false}},
+		{"empty list builds nothing", `{"pnpm":{"onlyBuiltDependencies":[]}}`, "", "9.0.0", map[string]bool{"a": false}},
+		{"workspace block list", `{}`, "packages:\n  - 'pkgs/*'\nonlyBuiltDependencies:\n  - a\n  - '@s/c'\nother: 1\n", "10.0.0", map[string]bool{"a": true, "@s/c": true, "b": false}},
+		{"workspace flow list", `{}`, "onlyBuiltDependencies: [a, 'b']\n", "10.0.0", map[string]bool{"a": true, "b": true, "c": false}},
+		{"pnpm 9 builds all", `{"packageManager":"pnpm@9.15.0"}`, "", "", map[string]bool{"a": true}},
+		{"pnpm 10 builds none", `{"packageManager":"pnpm@10.0.0+sha512.abc"}`, "", "", map[string]bool{"a": false}},
+		{"PATH pnpm 8 builds all", `{}`, "", "8.15.0", map[string]bool{"a": true}},
+		{"unknown version → narrow", `{}`, "", "", map[string]bool{"a": false}},
+		{"never wins", `{"pnpm":{"neverBuiltDependencies":["a"]}}`, "", "9.0.0", map[string]bool{"a": false, "b": true}},
+	}
+	for _, c := range cases {
+		dir := t.TempDir()
+		os.WriteFile(filepath.Join(dir, "package.json"), []byte(c.pkgJSON), 0o644)
+		if c.workspace != "" {
+			os.WriteFile(filepath.Join(dir, "pnpm-workspace.yaml"), []byte(c.workspace), 0o644)
+		}
+		pnpmVersion = func(string) string { return c.pathVer }
+		allow := pnpmBuildPolicy(dir)
+		for name, want := range c.want {
+			if got := allow(name); got != want {
+				t.Errorf("%s: allow(%q) = %v, want %v", c.name, name, got, want)
+			}
+		}
+	}
+}
+
+// Under pnpm/yarn the root's own scripts aren't replayed through npm — the
+// human is told instead.
+func TestRunRootScriptsNonNpmOnlyNotes(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"scripts":{"postinstall":"touch ran"}}`), 0o644)
+	_, stderr := captureStd(t, func() {
+		if err := runRootScripts(dir, "pnpm"); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if !strings.Contains(stderr, "`pnpm run <script>`") {
+		t.Errorf("no note:\n%s", stderr)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "ran")); !os.IsNotExist(err) {
+		t.Error("root script ran under pnpm")
 	}
 }

@@ -13,12 +13,14 @@ package box
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -386,6 +388,49 @@ func restore(pkgDir, backupDir string) (keepBackup bool, err error) {
 	return false, nil
 }
 
+// PkgDir resolves a lockfile-relative package path to the directory a script
+// may run in, or refuses it. The path comes from an attacker-writable lockfile
+// key, so it must be relative, free of "..", start with node_modules/, and
+// contain NO symlink: the resolved directory has to be exactly that path under
+// <projectDir>/node_modules. Anything else would aim the rw mount (or an
+// uncontained run) at a directory outside the dependency tree.
+func PkgDir(projectDir, relPath string) (string, error) {
+	slash := filepath.ToSlash(relPath)
+	if filepath.IsAbs(relPath) || !strings.HasPrefix(slash, "node_modules/") || slices.Contains(strings.Split(slash, "/"), "..") {
+		return "", fmt.Errorf("refusing script dir %q: not a plain path under node_modules", relPath)
+	}
+	root, err := filepath.EvalSymlinks(projectDir)
+	if err != nil {
+		return "", err
+	}
+	want := filepath.Join(root, relPath)
+	real, err := filepath.EvalSymlinks(want)
+	if err != nil {
+		return "", err
+	}
+	if real != want || !strings.HasPrefix(real, filepath.Join(root, "node_modules")+string(filepath.Separator)) {
+		return "", fmt.Errorf("refusing script dir %q: it resolves through a symlink to %s", relPath, real)
+	}
+	if fi, err := os.Stat(real); err != nil || !fi.IsDir() {
+		return "", fmt.Errorf("refusing script dir %q: not a directory", relPath)
+	}
+	return real, nil
+}
+
+// isolate moves pkgDir aside to backupDir and puts a fresh copy (new inodes)
+// back in its place: the backup keeps the original bytes for restore, and the
+// copy is what the script may write. On a failed copy the original is put back.
+func isolate(pkgDir, backupDir string) error {
+	if err := os.Rename(pkgDir, backupDir); err != nil {
+		return fmt.Errorf("pre-run backup: %w", err)
+	}
+	if err := os.CopyFS(pkgDir, os.DirFS(backupDir)); err != nil {
+		_, rerr := restore(pkgDir, backupDir)
+		return errors.Join(fmt.Errorf("pre-run copy: %w", err), rerr)
+	}
+	return nil
+}
+
 // Run executes the package's install scripts inside the sealed container,
 // under syscall observation when the strace image is available.
 // projectDir is the repo root; relPath is the package's lockfile path
@@ -403,17 +448,24 @@ func restore(pkgDir, backupDir string) (keepBackup bool, err error) {
 // for a run we could not fully OBSERVE (untraced-boxed: fail) — not because the
 // script misbehaved, but because we can't say that it didn't.
 func Run(runtime, image string, traced, strict bool, projectDir, relPath string) (Result, error) {
-	pkgDir := filepath.Join(projectDir, relPath)
-	before, err := snapshot(pkgDir)
+	pkgDir, err := PkgDir(projectDir, relPath)
 	if err != nil {
 		return Result{}, err
 	}
 
 	// Pre-run backup as a SIBLING (same filesystem → atomic rename restore).
 	// This is what makes "discard the output" real rather than aspirational.
+	// The ORIGINAL is moved aside and the box gets a fresh copy, so the rw
+	// mount never holds an inode shared with anything else (pnpm hardlinks
+	// package files into its global store).
 	backupDir := pkgDir + ".guard-backup"
-	if err := os.CopyFS(backupDir, os.DirFS(pkgDir)); err != nil {
-		return Result{}, fmt.Errorf("pre-run backup: %w", err)
+	if err := isolate(pkgDir, backupDir); err != nil {
+		return Result{}, err
+	}
+	before, err := snapshot(pkgDir)
+	if err != nil {
+		_, rerr := restore(pkgDir, backupDir)
+		return Result{}, errors.Join(err, rerr)
 	}
 	keepBackup := false
 	defer func() {
@@ -701,7 +753,11 @@ func scrubbedEnv() []string {
 // Even uncontained, the environment is scrubbed to the minimum a build needs:
 // the human approved running the script, not handing it every API token
 // sitting in their shell environment.
-func RunUncontained(pkgDir string) (Result, error) {
+func RunUncontained(projectDir, relPath string) (Result, error) {
+	pkgDir, err := PkgDir(projectDir, relPath)
+	if err != nil {
+		return Result{}, err
+	}
 	cmd := exec.Command("sh", "-c",
 		`for s in preinstall install postinstall; do npm run "$s" --if-present --foreground-scripts || exit $?; done`)
 	cmd.Dir = pkgDir

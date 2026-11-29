@@ -92,7 +92,12 @@ Companion to [DESIGN.md](DESIGN.md) (the *why*) and [README.md](../README.md) (t
  │                               (parses pip's "no matching distribution")
  │   ├── pyver/pyver.go          PyPI NormalizeName / Stable / Compare / FileVersion
  │                               (shared by freshness, registry/pypi, sdist)
- │   ├── lockfile/graph.go       package-lock graph rebuild for `guard why` (parent→child edges)
+ │   ├── lockfile/graph.go       `guard why` graph: BuildGraph(dir, manager) + Paths; npm edges
+ │   ├── lockfile/altgraph.go    pnpm v6/v9 (v9 snapshots:) + yarn classic/berry graphs;
+ │                               pnpm v5 → explicit unsupported error
+ │   ├── lockfile/scriptentries.go ScriptEntries(dir, manager): script-approval dirs +
+ │                               binding integrity — npm keys, pnpm .pnpm real dirs,
+ │                               yarn classic node_modules walk; berry → ErrBerryScripts
  │   ├── sbom/sbom.go            CycloneDX 1.5 / SPDX 2.3 SBOM renderer (`guard sbom`)
  │   ├── semver/semver.go        minimal version compare (dist-tag repointing)
  │   └── tty/                    "is a human attached?" (termios; /dev/null lies)
@@ -157,7 +162,9 @@ Companion to [DESIGN.md](DESIGN.md) (the *why*) and [README.md](../README.md) (t
    │                           runs (node_modules is on disk, nothing has executed);
    │                           firstErr keeps cmdCheck's exit-code precedence
    │
-   ├─ handleScripts            for each lockfile entry (lockfile.InstalledPaths):
+   ├─ handleScripts            for each entry (lockfile.ScriptEntries, detectManager's mgr):
+   │     ├─ box.PkgDir ────────── refuse ../abs/symlinked/non-node_modules paths
+   │     ├─ pnpmBuildPolicy ───── pnpm only: skip what onlyBuiltDependencies wouldn't build
    │     ├─ scanner.ReadScripts ── cheap gate: ~90% exit here (no scripts)
    │     ├─ scanner.ScanDir ────── full capability sweep, script-bearing only
    │     ├─ approvals.Get → Entry.AppliesTo(lockfile integrity): a changed
@@ -283,7 +290,8 @@ the shared history.
 | Build-provenance verification | `attestation/attestation.go` — `verifyOne` (DSSE + Fulcio chain) then `bindStatement` (digest bind + signer↔source repo via `githubRepoPath`); gated by `flag: provenance`, wired in `gates.go` `checkProvenance` |
 | License-policy gate | `license/license.go` (SPDX deny/allow); wired in `gates.go` `checkLicenses` |
 | SBOM output (CycloneDX / SPDX) | `sbom/sbom.go`; `cmd_sbom.go` `cmdSbom` |
-| `guard why` dependency graph | `lockfile/graph.go` (`BuildGraph` / `Paths`); `cmd_why.go` `cmdWhy` |
+| `guard why` dependency graph | `lockfile/graph.go` (`BuildGraph` / `Paths`), pnpm/yarn in `lockfile/altgraph.go`; `cmd_why.go` `cmdWhy` |
+| Script approval for a manager | `lockfile/scriptentries.go` `ScriptEntries`; policy/fail-closed in `scripts.go` `handleScripts` / `pnpmBuildPolicy`; containment in `box.PkgDir`, fresh-copy run dir in `box.isolate` |
 | Another lockfile format | `lockfile/altlock.go` + dispatch in `lockfile.go` `parseNamed`; set `Pkg.FromRegistry` if the format omits tarball URLs, `Pkg.Ecosystem` if it isn't npm |
 | pip / requirements.txt behavior | parser `lockfile/requirements.go`; PyPI lookups `freshness.go` (`pypiPublishTime`/`pypiLatestSafe`); `config.RegistryFor`; install filter `registry/pypi.go`; `cmd_init.go` `detectManager` ("pip"), `cmd_install.go` `installPip` / `buildInstall("pip")` / `pipEnv`, ecosystem gates in `cmdCheck`/`gatherCheck`/`installGates`/`checkLockfileIntegrity` |
 | Lockfile-integrity gate scope | `gates.go` `checkableDep` / `hasTarballURL` — used by BOTH `gatherCheck` and `checkLockfileIntegrity` |

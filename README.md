@@ -198,7 +198,7 @@ bump them by hand, so a later `npm install` can't pull a freshly-compromised pat
 |---|---|
 | Ignore-scripts (`guard` + `.npmrc`) | install-time code execution, the #1 npm attack vector — even via plain npm |
 | Static scan at approval | network, child_process, secret-path, and eval signals, **plus LLM/agent-injection** (prompt-injection prose, Trojan-Source bidi, zero-width hiding) for when an agent reviews your deps |
-| Boxed + traced script run | exfil from approved scripts — the container both **cages and watches** (detail below) |
+| Boxed + traced script run | exfil from approved scripts — the container both **cages and watches** (detail below); the writable dir must be a real, symlink-free path under `node_modules`, and is a fresh copy so pnpm-store hardlinks can't be written through |
 | pip: wheels only, sdists trial-built | a Python sdist's `setup.py` / build backend: never run by pip until guard has scanned it (Python set), you approved it once (bound to its sha256), and a **boxed + traced trial build** came back clean — `--allow-sdist` |
 
 When you approve a script, it runs in a **digest-pinned container**: no network, no
@@ -306,7 +306,7 @@ guard check [--all] [--json] [--confirm] [--quiet] [--hook=pre-commit|pre-push]
                                      #   --hook= tells guard which git phase called it; at pre-push it
                                      #   reads git's ref lines on stdin and checks the OUTGOING commits
 guard scan <dir> [--json]            # static-scan one package dir (scripts, caps, injection)
-guard why <pkg> [--all]              # which direct dep(s) pull a package in (npm lockfile; not pip)
+guard why <pkg> [--all]              # which direct dep(s) pull a package in (npm / pnpm v6+ / yarn; not pip)
 guard sbom [--spdx]                  # write an SBOM (CycloneDX, or SPDX) to stdout
 
 # ── Decisions & waivers ────────────────────────────────────
@@ -424,9 +424,12 @@ others leave.
 - A `.bin` entry from a malicious package still executes when *invoked* — install
   protection can't help once you run the code on purpose.
 - `guard install` routes **npm, pnpm, and yarn** through the cooldown proxy
-  (manager auto-detected from the lockfile). The **boxed lifecycle-script
-  approval** flow stays npm-only — under pnpm/yarn scripts simply stay disabled
-  (`--ignore-scripts`) and the lockfile re-check still runs.
+  (manager auto-detected from the lockfile). **Boxed lifecycle-script approval**
+  covers npm, pnpm (only what pnpm's own `onlyBuiltDependencies` policy would build)
+  and yarn classic; under **yarn Berry** scripts stay disabled (`--ignore-scripts`)
+  and guard says so. A pnpm/yarn entry with no integrity hash re-prompts every time
+  — there's nothing to bind an approval to. The project's own root scripts are
+  replayed only under npm.
 - **How much of each lockfile is checked.** npm (`package-lock.json`) gets
   everything. pnpm (`pnpm-lock.yaml`, v5/pnpm-7 and v6+/pnpm-8 key shapes) gets
   advisories, cooldown *and* the integrity gates — its entries are marked as
@@ -463,9 +466,8 @@ Directional, not commitments — depguard is **npm-first** today. On the radar:
   Cargo (Rust), and RubyGems. The layered model
   (cooldown, name gate, scan, box, advisory re-check) is ecosystem-agnostic; each needs
   its own registry + lockfile adapter.
-- **pnpm / yarn parity.** Installs already route through the cooldown proxy for all three;
-  the **boxed lifecycle-script approval** is npm-only today (it reads `package-lock.json`)
-  — extend it to the pnpm/yarn lockgraphs.
+- **yarn Berry script approval.** npm, pnpm and yarn classic get boxed approval; Berry
+  needs a binding hash (its `checksum` is a cache key, not SRI) and a PnP-aware box.
 - **Richer tracing.** A kernel-level **eBPF / Falco**-style probe to complement `strace`
   inside the box.
 - **Deeper provenance.** Verify **Rekor** transparency-log inclusion, the SCT, and **TUF**

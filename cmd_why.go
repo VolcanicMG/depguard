@@ -9,14 +9,15 @@ import (
 	"depguard/internal/ui"
 )
 
-// ─── guard approve ───────────────────────────────────────────────────────────
+// ─── guard why ───────────────────────────────────────────────────────────────
 
 // cmdWhy explains why a package is present: it prints the dependency path(s)
 // from a direct dependency down to the named package — the first question when
 // `guard check` flags a transitive dep you don't recognize ("which of MY deps
 // dragged this in?"). The graph is name-level (versions are reported in the
-// header but not used for routing), and npm-only: pnpm/yarn lockfiles don't
-// carry a graph we parse zero-dep, so those users get a clear message.
+// header but not used for routing). It reads the lockfile of the manager
+// detectManager picks: package-lock.json, pnpm-lock.yaml (v6/v9; v5 is refused
+// explicitly) or yarn.lock (classic and berry).
 //
 // Accepts a bare name or "name@version" (the version is ignored for routing).
 // Without --all it caps output at whyMaxPaths to keep deep graphs readable.
@@ -43,13 +44,14 @@ func cmdWhy(args []string) error {
 	if err != nil {
 		return err
 	}
-	if detectManager(dir) == "pip" {
+	mgr := detectManager(dir)
+	if mgr == "pip" {
 		fmt.Fprintln(os.Stderr, "guard why: not supported for requirements.txt (it records no dependency graph)")
 		os.Exit(2)
 	}
-	g, err := lockfile.BuildGraph(dir)
+	g, err := lockfile.BuildGraph(dir, mgr)
 	if os.IsNotExist(err) {
-		return fmt.Errorf("guard why needs an npm package-lock.json (pnpm/yarn dependency graphs aren't supported)")
+		return fmt.Errorf("guard why needs a lockfile (package-lock.json, pnpm-lock.yaml or yarn.lock) — run guard install first")
 	}
 	if err != nil {
 		return err

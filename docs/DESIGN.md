@@ -310,6 +310,15 @@ Only packages with an **approved** install script ever enter the box. It is both
                                # (seccomp, ro node_modules mount, etc.) in §11a–§11b.
 ```
 
+**Which directory is writable is itself attacker-influenced** — it comes from a
+lockfile key. So before anything reads, prompts about or runs a package, the path
+must be relative, `..`-free, under `<project>/node_modules`, and resolve with **no
+symlink** (`box.PkgDir`; also enforced for uncontained runs). And the box never
+writes the original files: they're moved aside as the restore copy and the script
+runs on a **fresh copy** (new inodes), so a pnpm package's hardlinks into the global
+store can't carry a write out to every other project. Restore renames the original
+back into that same real directory.
+
 **Watched, not blindly blocked** — run instrumented so we see *intent*:
 
 ```
@@ -764,7 +773,8 @@ agents.
                                     check spans all
                                     three managers. As of v0.8.0 `guard install`
                                     PROXIES all three too (§11e); boxed script
-                                    approval stays npm-only.
+                                    approval covers npm, pnpm and yarn classic
+                                    (v1.4.0); yarn Berry is deferred.
    → io_uring/seccomp               box runs under a seccomp profile blocking
                                     io_uring_* (else network I/O is invisible to
                                     strace) + the kernel keyring (keyctl/add_key/
@@ -1012,15 +1022,22 @@ Five capabilities added in one pass:
      absent rather than passing silently.
 
  GUARD WHY (internal/lockfile graph, guard why <pkg>)
-   → reconstructs the npm lockfile's parent->child graph and prints the path(s)
+   → reconstructs the lockfile's parent->child graph and prints the path(s)
      from a direct dependency down to a transitive one — triage for "what pulled
-     this in?". npm-only (pnpm/yarn carry no graph we parse zero-dep).
+     this in?". v1.4.0: all node formats — package-lock, pnpm v6 + v9 (edges
+     from v9's snapshots:), yarn classic (roots from package.json) and berry
+     (roots from its workspace entries). pnpm v5 is refused with an explicit
+     "unsupported lockfileVersion" error, never an empty graph.
 
  pnpm/yarn INSTALL PROXYING (buildInstall / detectManager)
    → guard install now detects the manager from the lockfile and routes npm,
      pnpm, AND yarn through the same ephemeral cooldown proxy (registry override
      by flag for npm/pnpm, by env for yarn berry). Closes the loudest §11d gap.
-     Boxed script approval stays npm-only (it enumerates from package-lock.json).
+     v1.4.0: boxed script approval for pnpm (real .pnpm/<name>@<ver> dirs,
+     respecting onlyBuiltDependencies — guard only narrows what pnpm would run)
+     and yarn classic (node_modules walk bound to yarn.lock). An entry with no
+     integrity hash never inherits an approval (fail closed). yarn Berry: deferred
+     (no SRI hash to bind to), and guard says so.
 ```
 
 **v0.8.1 — feedback polish:** cooldown violations show an ETA ("clears cooldown in ~3d"); `guard check` prints a one-line rollup verdict (deps count + gating categories); the slow per-package network checks (provenance, maintainer) show `N/M` progress on a TTY; `guard status` lists the license + provenance gates and whether each is enabled; `guard init` prints numbered next steps. Output-only — no new commands, flags, or policy keys.

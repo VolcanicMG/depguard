@@ -2,12 +2,15 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
+	"strings"
 
 	"depguard/internal/approvals"
 	"depguard/internal/box"
@@ -18,9 +21,15 @@ import (
 )
 
 // handleScripts finds every installed package that wanted to run a lifecycle
-// script, and walks each through the ask-once approval flow.
-func handleScripts(dir string, cfg config.Config, appr *approvals.File) error {
-	entries, err := lockfile.InstalledPaths(dir)
+// script, and walks each through the ask-once approval flow. manager is the one
+// detectManager chose; it decides where package dirs and integrity come from.
+func handleScripts(dir, manager string, cfg config.Config, appr *approvals.File) error {
+	entries, err := lockfile.ScriptEntries(dir, manager)
+	if errors.Is(err, lockfile.ErrBerryScripts) {
+		fmt.Fprintf(os.Stderr, "guard: yarn install ran with lifecycle scripts disabled. %v —\n"+
+			"       if a dependency's postinstall is genuinely needed, review and run it manually.\n", err)
+		return nil
+	}
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil // no lockfile (npm install with no package.json?) — nothing to do
@@ -28,10 +37,14 @@ func handleScripts(dir string, cfg config.Config, appr *approvals.File) error {
 		return err
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
+	var allowBuild func(string) bool
+	if manager == "pnpm" {
+		allowBuild = pnpmBuildPolicy(dir)
+	}
 
 	interactive := stdinIsTTY()
 	runtime := box.Runtime()
-	var skipped []string
+	var skipped, notAllowed []string
 
 	// The observation image is ensured lazily: most installs have no
 	// script-bearing packages and should never pay for (or build) it.
@@ -44,7 +57,15 @@ func handleScripts(dir string, cfg config.Config, appr *approvals.File) error {
 	}
 
 	for _, e := range entries {
-		pkgDir := filepath.Join(dir, e.Path)
+		// The path is a lockfile key (attacker-writable): it must name a real
+		// dir inside node_modules before anything reads, prompts about or runs it.
+		pkgDir, err := box.PkgDir(dir, e.Path)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				fmt.Fprintf(os.Stderr, "guard: %s@%s — %v — its scripts will not run\n", e.Name, e.Version, err)
+			}
+			continue // not unpacked (optional dep for another platform, etc.)
+		}
 		// Cheap gate first: one package.json read. The full capability sweep
 		// only runs for the few packages that actually declare scripts —
 		// otherwise installs with 1000+ deps would crawl.
@@ -61,10 +82,20 @@ func handleScripts(dir string, cfg config.Config, appr *approvals.File) error {
 		}
 
 		key := e.Name + "@" + e.Version
+		if allowBuild != nil && !allowBuild(e.Name) {
+			// pnpm itself would not have built this one: depguard only narrows.
+			notAllowed = append(notAllowed, key)
+			continue
+		}
 		entry, known := appr.Get(key)
 		if known && !entry.AppliesTo(e.Integrity) {
 			// The decision was about bytes that are no longer what will run.
 			fmt.Fprintf(os.Stderr, "guard: approval for %s was for a different tarball (integrity changed) — re-review\n", key)
+			known = false
+		}
+		if known && manager != "npm" && e.Integrity == "" && entry.Decision != approvals.Denied {
+			// Nothing to bind the yes to: it could be about any bytes (fail closed).
+			fmt.Fprintf(os.Stderr, "guard: %s has no integrity hash in the lockfile — its approval can't be trusted, re-review\n", key)
 			known = false
 		}
 		if known && entry.Decision == approvals.Denied {
@@ -112,6 +143,13 @@ func handleScripts(dir string, cfg config.Config, appr *approvals.File) error {
 		}
 	}
 
+	if len(notAllowed) > 0 {
+		fmt.Fprintf(os.Stderr, "\nguard: %d package(s) have build scripts pnpm's policy does not allow (onlyBuiltDependencies) — not run:\n", len(notAllowed))
+		for _, k := range notAllowed {
+			fmt.Fprintln(os.Stderr, "   ", k)
+		}
+		fmt.Fprintln(os.Stderr, "  Allow one with: pnpm approve-builds, then re-run guard install")
+	}
 	if len(skipped) > 0 {
 		fmt.Fprintf(os.Stderr, "\nguard: %d package(s) want install scripts but no one was here to approve:\n", len(skipped))
 		for _, k := range skipped {
@@ -192,7 +230,6 @@ func printScanReport(key string, rep scanner.Report, sdist bool) {
 // An UNSAFE trace verdict converts the approval into an automatic denial:
 // the evidence outranks the human's earlier yes.
 func runApproved(key, projectDir, relPath string, d approvals.Decision, runtime, boxImage string, boxTraced bool, cfg config.Config, appr *approvals.File) error {
-	pkgDir := filepath.Join(projectDir, relPath)
 	switch {
 	case runtime != "":
 		// Fail-closed policy: if we can't observe the run (no strace image) and
@@ -266,7 +303,7 @@ func runApproved(key, projectDir, relPath string, d approvals.Decision, runtime,
 		}
 		// Explicit human approval recorded — the only path that runs bare.
 		fmt.Fprintf(os.Stderr, "guard: %s — running UNCONTAINED (explicitly approved)...\n", key)
-		res, err := box.RunUncontained(pkgDir)
+		res, err := box.RunUncontained(projectDir, relPath)
 		if err != nil {
 			return fmt.Errorf("%s uncontained run: %w", key, err)
 		}
@@ -294,8 +331,9 @@ func uncontainedAllowed(cfg config.Config) bool {
 // runRootScripts replays the root project's own lifecycle scripts — trusted
 // code from the repo itself, run normally (not boxed). `prepare` is included
 // here, unlike for registry deps: npm runs prepare for the ROOT project on
-// install (husky and friends depend on that).
-func runRootScripts(dir string) error {
+// install (husky and friends depend on that). Under pnpm/yarn it only says
+// which ones were skipped: their run semantics aren't npm's.
+func runRootScripts(dir, manager string) error {
 	raw, err := os.ReadFile(filepath.Join(dir, "package.json"))
 	if err != nil {
 		return nil // no root manifest — nothing to run
@@ -316,10 +354,108 @@ func runRootScripts(dir string) error {
 	if !any {
 		return nil
 	}
+	if manager != "npm" {
+		fmt.Fprintf(os.Stderr, "guard: the project's own lifecycle scripts were skipped too — run them with `%s run <script>` if needed.\n", manager)
+		return nil
+	}
 	fmt.Fprintln(os.Stderr, "guard: running the project's own lifecycle scripts (trusted)...")
 	cmd := exec.Command("sh", "-c",
 		`for s in preinstall install postinstall prepare; do npm run "$s" --if-present || exit $?; done`)
 	cmd.Dir = dir
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	return cmd.Run()
+}
+
+// pnpmVersion reports the pnpm on PATH ("" when unknown); a var so tests pin it.
+var pnpmVersion = func(dir string) string {
+	cmd := exec.Command("pnpm", "--version")
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// pnpmBuildPolicy returns which dependencies pnpm ITSELF would have built, so
+// depguard never runs a script pnpm would have skipped (it only narrows):
+//   - an onlyBuiltDependencies list (package.json "pnpm" or pnpm-workspace.yaml)
+//     → only those names;
+//   - no list: pnpm ≥10 builds nothing by default, pnpm <10 builds everything;
+//     an unknown version is treated as ≥10 (the narrower reading);
+//   - neverBuiltDependencies always wins.
+//
+// ponytail: dangerouslyAllowAllBuilds / onlyBuiltDependenciesFile aren't read,
+// which can only make depguard run FEWER scripts than pnpm would.
+func pnpmBuildPolicy(dir string) func(name string) bool {
+	var pkg struct {
+		PackageManager string `json:"packageManager"`
+		Pnpm           struct {
+			Only  *[]string `json:"onlyBuiltDependencies"`
+			Never []string  `json:"neverBuiltDependencies"`
+		} `json:"pnpm"`
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "package.json")); err == nil {
+		_ = json.Unmarshal(b, &pkg)
+	}
+	only, never := pkg.Pnpm.Only, pkg.Pnpm.Never
+	if ws, err := os.ReadFile(filepath.Join(dir, "pnpm-workspace.yaml")); err == nil {
+		if l, ok := yamlTopList(ws, "onlyBuiltDependencies"); ok {
+			only = &l
+		}
+		if l, ok := yamlTopList(ws, "neverBuiltDependencies"); ok {
+			never = append(never, l...)
+		}
+	}
+	all := false
+	if only == nil {
+		ver := strings.TrimPrefix(pkg.PackageManager, "pnpm@")
+		if ver == pkg.PackageManager { // not a pnpm@ pin
+			ver = pnpmVersion(dir)
+		}
+		major, _, _ := strings.Cut(ver, ".")
+		n, err := strconv.Atoi(major)
+		all = err == nil && n < 10
+	}
+	return func(name string) bool {
+		if slices.Contains(never, name) {
+			return false
+		}
+		return all || (only != nil && slices.Contains(*only, name))
+	}
+}
+
+// yamlTopList reads a top-level YAML string list, block (`key:\n  - a`) or
+// flow (`key: [a, 'b']`). ok is false when the key is absent.
+func yamlTopList(raw []byte, key string) (list []string, ok bool) {
+	in := false
+	for _, ln := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		if rest, found := strings.CutPrefix(ln, key+":"); found {
+			ok, in = true, true
+			if rest = strings.TrimSpace(rest); strings.HasPrefix(rest, "[") {
+				for _, v := range strings.Split(strings.Trim(rest, "[]"), ",") {
+					if v = strings.Trim(strings.TrimSpace(v), `'"`); v != "" {
+						list = append(list, v)
+					}
+				}
+				in = false
+			}
+			continue
+		}
+		if !in {
+			continue
+		}
+		t := strings.TrimSpace(ln)
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		if ln[0] != ' ' && ln[0] != '\t' && !strings.HasPrefix(ln, "-") {
+			in = false // next top-level key
+			continue
+		}
+		if v, isItem := strings.CutPrefix(t, "- "); isItem {
+			list = append(list, strings.Trim(strings.TrimSpace(v), `'"`))
+		}
+	}
+	return list, ok
 }

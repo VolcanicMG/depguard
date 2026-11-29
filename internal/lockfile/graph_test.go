@@ -32,7 +32,7 @@ func writeLock(t *testing.T, body string) string {
 }
 
 func TestBuildGraphRootsAndVersions(t *testing.T) {
-	g, err := BuildGraph(writeLock(t, sampleLock))
+	g, err := BuildGraph(writeLock(t, sampleLock), "npm")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +50,7 @@ func TestBuildGraphRootsAndVersions(t *testing.T) {
 }
 
 func TestPathsTransitive(t *testing.T) {
-	g, err := BuildGraph(writeLock(t, sampleLock))
+	g, err := BuildGraph(writeLock(t, sampleLock), "npm")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +70,7 @@ func TestPathsTransitive(t *testing.T) {
 }
 
 func TestPathsDirectDep(t *testing.T) {
-	g, _ := BuildGraph(writeLock(t, sampleLock))
+	g, _ := BuildGraph(writeLock(t, sampleLock), "npm")
 	// lodash is direct: it's a root, and its only path is the root-only one.
 	paths := g.Paths("lodash", 0)
 	if len(paths) != 1 || len(paths[0]) != 1 || paths[0][0] != "lodash" {
@@ -79,14 +79,14 @@ func TestPathsDirectDep(t *testing.T) {
 }
 
 func TestPathsMaxCap(t *testing.T) {
-	g, _ := BuildGraph(writeLock(t, sampleLock))
+	g, _ := BuildGraph(writeLock(t, sampleLock), "npm")
 	if got := g.Paths("qs", 1); len(got) != 1 {
 		t.Errorf("maxPaths=1 returned %d paths, want 1", len(got))
 	}
 }
 
 func TestBuildGraphMissingLockfile(t *testing.T) {
-	_, err := BuildGraph(t.TempDir())
+	_, err := BuildGraph(t.TempDir(), "npm")
 	if !os.IsNotExist(err) {
 		t.Errorf("expected os.ErrNotExist for missing lockfile, got %v", err)
 	}

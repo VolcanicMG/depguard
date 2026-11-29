@@ -1,4 +1,5 @@
-// Package lockfile reads package-lock.json — depguard's source of truth for
+// Package lockfile reads the project's lockfile (package-lock.json,
+// pnpm-lock.yaml, yarn.lock, requirements.txt) — depguard's source of truth for
 // "what is actually installed" (DESIGN.md §10). No external database tracks
 // projects; the lockfile is already version-controlled state.
 package lockfile
@@ -98,8 +99,9 @@ func InstalledPaths(dir string) ([]Entry, error) {
 //
 // It auto-detects the lockfile: package-lock.json (npm), then pnpm-lock.yaml,
 // then yarn.lock, then requirements.txt (pip). The check path
-// (advisory/cooldown/integrity) thus covers all four; `guard install` itself remains npm-shaped because it
-// shells out to npm.
+// (advisory/cooldown/integrity) thus covers all four. Per-ref snapshots go
+// through the same InstalledAt/parseNamed, so they cover all four too. Script
+// approval enumerates by manager instead: see ScriptEntries.
 func Installed(dir string) ([]Pkg, error) {
 	pkgs, _, err := InstalledAt(dir, "")
 	return pkgs, err

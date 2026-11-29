@@ -104,10 +104,8 @@ func cmdInstall(npmCmd string, npmArgs []string) error {
 	}
 
 	// Detect the package manager from the lockfile so pnpm/yarn installs route
-	// through the SAME ephemeral proxy as npm (§5). guard install used to be
-	// npm-only at install time; now all three are cooldown-filtered. The boxed
-	// lifecycle-script approval flow (§7–§8) stays npm-only — see the note after
-	// the install.
+	// through the SAME ephemeral proxy as npm (§5): all three are
+	// cooldown-filtered, and all but yarn Berry get boxed script approval (§7–§8).
 	mgr := detectManager(dir)
 	if mgr == "pip" {
 		return installPip(dir, cfg, npmCmd, npmArgs)
@@ -160,27 +158,21 @@ func cmdInstall(npmCmd string, npmArgs []string) error {
 		return err
 	}
 
-	// 5. Script-bearing packages: detect → approve → box (§7, §8). This reads
-	// package-lock.json to enumerate packages, so it's npm-only; under pnpm/yarn
-	// scripts simply stayed disabled (--ignore-scripts above) and the lockfile
-	// re-check below still runs over all three managers.
-	if cfg.IgnoreScripts && mgr == "npm" {
-		if err := handleScripts(dir, cfg, appr); err != nil {
+	// 5. Script-bearing packages: detect → approve → box (§7, §8). npm, pnpm and
+	// yarn classic enumerate their real package dirs (lockfile.ScriptEntries);
+	// yarn Berry is deferred and says so. The lockfile re-check above already
+	// ran over all three managers.
+	if cfg.IgnoreScripts {
+		if err := handleScripts(dir, mgr, cfg, appr); err != nil {
 			return err
 		}
 		// The ROOT project's own lifecycle scripts were also skipped by
 		// --ignore-scripts, but they're the user's own committed code — the
 		// thing depguard exists to protect, not protect against. Run them so
 		// husky/patch-package-style setups keep working.
-		if err := runRootScripts(dir); err != nil {
+		if err := runRootScripts(dir, mgr); err != nil {
 			return err
 		}
-	} else if cfg.IgnoreScripts && mgr != "npm" {
-		fmt.Fprintf(os.Stderr,
-			"guard: %s install ran with lifecycle scripts disabled. Boxed script\n"+
-				"       approval is npm-only for now — if a dependency's postinstall is\n"+
-				"       genuinely needed, review and run it manually. Lockfile re-checked below.\n",
-			mgr)
 	}
 
 	return nil

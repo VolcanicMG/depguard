@@ -103,11 +103,11 @@ func TestRunUncontainedScrubsEnv(t *testing.T) {
 		t.Skip("npm not on PATH")
 	}
 	t.Setenv("GUARD_LEAK_PROBE", "tok-should-not-leak")
-	dir := t.TempDir()
+	proj, dir := pkgUnder(t, "u")
 	writeFile(t, dir, "package.json", `{"name":"u","version":"1.0.0","scripts":{"postinstall":"node mark.js"}}`)
 	writeFile(t, dir, "mark.js", `const fs=require('fs');fs.writeFileSync('marker.txt','ran');fs.writeFileSync('leak.txt',String(process.env.GUARD_LEAK_PROBE||''));`)
 
-	res, err := RunUncontained(dir)
+	res, err := RunUncontained(proj, "node_modules/u")
 	if err != nil {
 		t.Fatalf("RunUncontained: %v (out: %s)", err, res.Output)
 	}
@@ -474,11 +474,11 @@ func TestRunUncontainedBoundsOutput(t *testing.T) {
 	maxScriptOutput = 512
 	defer func() { maxScriptOutput = orig }()
 
-	dir := t.TempDir()
+	proj, dir := pkgUnder(t, "u")
 	writeFile(t, dir, "package.json", `{"name":"u","version":"1.0.0","scripts":{"postinstall":"node flood.js"}}`)
 	writeFile(t, dir, "flood.js", `process.stdout.write("x".repeat(200000));`)
 
-	res, err := RunUncontained(dir)
+	res, err := RunUncontained(proj, "node_modules/u")
 	if err != nil {
 		t.Fatalf("RunUncontained: %v", err)
 	}
@@ -570,5 +570,144 @@ func TestRunPyBuildRefusesOddNames(t *testing.T) {
 func TestObsImageHasPip(t *testing.T) {
 	if !strings.Contains(obsDockerfile, "python3-pip") || !strings.Contains(obsDockerfile, "python3-venv") || obsImage != "depguard-box:4" {
 		t.Errorf("obs image recipe/tag: %s %q", obsImage, obsDockerfile)
+	}
+}
+
+// pkgUnder makes <tmp>/node_modules/<name> and returns (project, pkgDir).
+func pkgUnder(t *testing.T, name string) (string, string) {
+	t.Helper()
+	proj := t.TempDir()
+	dir := filepath.Join(proj, "node_modules", name)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return proj, dir
+}
+
+// Lockfile keys are attacker-writable: a key that climbs out with "..", is
+// absolute, isn't under node_modules, or routes through a symlink must never
+// become the rw mount or the uncontained cwd (skeptic #1/#12).
+func TestPkgDirContainment(t *testing.T) {
+	proj, _ := pkgUnder(t, "ok")
+	if err := os.MkdirAll(filepath.Join(proj, "node_modules", "a", "node_modules", "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(proj, "node_modules", "evil")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(proj, "node_modules", "ok"), filepath.Join(proj, "node_modules", "alias")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(proj, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, rel := range []string{"node_modules/ok", "node_modules/a/node_modules/b"} {
+		got, err := PkgDir(proj, rel)
+		if err != nil {
+			t.Errorf("PkgDir(%q) refused a plain package dir: %v", rel, err)
+			continue
+		}
+		if real, _ := filepath.EvalSymlinks(filepath.Join(proj, rel)); got != real {
+			t.Errorf("PkgDir(%q) = %q, want %q", rel, got, real)
+		}
+	}
+	for _, rel := range []string{
+		"node_modules/../src",                  // climbs out
+		"node_modules/ok/../../src",            // climbs out mid-path
+		"node_modules/ok/..",                   // trailing ..
+		"src",                                  // not under node_modules
+		"",                                     // the project root itself
+		filepath.Join(proj, "node_modules/ok"), // absolute
+		"node_modules/evil",                    // symlink pointing outside
+		"node_modules/alias",                   // symlink, even to an inside dir
+	} {
+		if got, err := PkgDir(proj, rel); err == nil {
+			t.Errorf("PkgDir(%q) = %q, want refusal", rel, got)
+		}
+	}
+}
+
+// The uncontained path enforces the same containment: a refused key never
+// gets a shell.
+func TestRunUncontainedRefusesEscape(t *testing.T) {
+	proj := t.TempDir()
+	if _, err := RunUncontained(proj, "node_modules/../"); err == nil {
+		t.Error("RunUncontained ran outside node_modules")
+	}
+}
+
+// pnpm hardlinks package files into its global store: the box must run on
+// fresh inodes so a script writing "its own" file can't rewrite the store copy
+// every other project shares. isolate moves the original aside (the backup)
+// and hands the box a copy; restore brings the untouched original back.
+func TestIsolateBreaksHardlinks(t *testing.T) {
+	proj, dir := pkgUnder(t, "linked")
+	store := filepath.Join(t.TempDir(), "store-index.js")
+	if err := os.WriteFile(store, []byte("pristine"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(store, filepath.Join(dir, "index.js")); err != nil {
+		t.Skipf("hardlinks unsupported here: %v", err)
+	}
+	backup := dir + ".guard-backup"
+	if err := isolate(dir, backup); err != nil {
+		t.Fatalf("isolate: %v", err)
+	}
+	// What the script would do: rewrite its own file in place.
+	if err := os.WriteFile(filepath.Join(dir, "index.js"), []byte("PWNED"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(store); string(b) != "pristine" {
+		t.Fatalf("a write in the box's package dir reached the shared store: %q", b)
+	}
+	if _, err := restore(dir, backup); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(proj, "node_modules", "linked", "index.js")); string(b) != "pristine" {
+		t.Errorf("restore did not bring back the original: %q", b)
+	}
+}
+
+// A failed copy must leave the original exactly where it was.
+func TestIsolatePutsOriginalBackOnCopyFailure(t *testing.T) {
+	_, dir := pkgUnder(t, "p")
+	writeFile(t, dir, "index.js", "orig")
+	backup := dir + ".guard-backup"
+	// A stale backup with a clashing file makes the rename fail up front.
+	if err := os.MkdirAll(backup, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, backup, "stale", "x")
+	if err := isolate(dir, backup); err == nil {
+		t.Fatal("isolate succeeded onto a stale non-empty backup")
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "index.js")); err != nil || string(b) != "orig" {
+		t.Errorf("original disturbed: %q %v", b, err)
+	}
+}
+
+// The copy itself failing (an unreadable file) also puts the original back.
+func TestIsolateRestoresWhenCopyFails(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads mode-000 files")
+	}
+	_, dir := pkgUnder(t, "p")
+	writeFile(t, dir, "index.js", "orig")
+	writeFile(t, dir, "secret", "x")
+	if err := os.Chmod(filepath.Join(dir, "secret"), 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(filepath.Join(dir, "secret"), 0o644)
+	backup := dir + ".guard-backup"
+	if err := isolate(dir, backup); err == nil {
+		t.Fatal("isolate succeeded with an unreadable file")
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, "index.js")); err != nil || string(b) != "orig" {
+		t.Errorf("original not put back: %q %v", b, err)
+	}
+	if _, err := os.Stat(backup); !os.IsNotExist(err) {
+		t.Error("backup dir left behind after a failed isolate")
 	}
 }

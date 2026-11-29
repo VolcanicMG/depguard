@@ -2,13 +2,11 @@ package lockfile
 
 // Dependency-graph reconstruction for `guard why` — the only consumer that
 // needs PARENT→CHILD edges, not just the flat name@version set the checks use.
-// npm's package-lock.json (v2/v3) records each package's own `dependencies`
-// (and dev/optional/peer) map, so we can rebuild "who pulled in X" at the name
-// level without resolving exact versions: the question a human asks is "which
-// of MY direct deps drags this transitive package in", and a name-level path
-// answers that. pnpm/yarn lockfiles don't carry a full graph in a form we parse
-// zero-dep, so Graph is npm-only and callers surface a clear "needs
-// package-lock.json" message for the others.
+// The graph is name-level on purpose: the question a human asks is "which of
+// MY direct deps drags this transitive package in", and a name-level path
+// answers that without resolving exact versions. npm's package-lock.json
+// (v2/v3) records each package's own dependency maps; pnpm (v6/v9) and yarn
+// (classic/berry) are parsed in altgraph.go.
 
 import (
 	"encoding/json"
@@ -19,7 +17,7 @@ import (
 	"strings"
 )
 
-// Graph is the name-level dependency graph of an npm lockfile.
+// Graph is the name-level dependency graph of a lockfile.
 type Graph struct {
 	// Roots are the project's DIRECT dependency names (prod + dev + optional):
 	// the entries declared in the root package, i.e. the only legitimate
@@ -54,15 +52,30 @@ func (p lockPkgDeps) allDeps() []string {
 	return out
 }
 
-// BuildGraph reads the npm package-lock.json in dir and reconstructs the
-// name-level dependency graph. Returns os.ErrNotExist when there is no
-// package-lock.json (the caller distinguishes "no npm lockfile" from a real
-// parse error, since pnpm/yarn aren't supported here).
-func BuildGraph(dir string) (*Graph, error) {
-	raw, err := os.ReadFile(filepath.Join(dir, "package-lock.json"))
+// BuildGraph reconstructs the name-level dependency graph from the lockfile of
+// manager (the one detectManager chose: "npm", "pnpm" or "yarn"). Returns
+// os.ErrNotExist when that lockfile is absent, and an explicit error for a
+// format it can't read (pnpm v5) — never an empty graph standing in for one.
+func BuildGraph(dir, manager string) (*Graph, error) {
+	name := map[string]string{"npm": "package-lock.json", "pnpm": "pnpm-lock.yaml", "yarn": "yarn.lock"}[manager]
+	if name == "" {
+		return nil, fmt.Errorf("no dependency graph for %q", manager)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, name))
 	if err != nil {
 		return nil, err // includes os.ErrNotExist — caller maps it to a helpful message
 	}
+	switch manager {
+	case "pnpm":
+		return pnpmGraph(raw)
+	case "yarn":
+		return yarnGraph(raw, rootDeps(dir))
+	}
+	return npmGraph(raw)
+}
+
+// npmGraph builds the graph from package-lock.json (v2/v3) bytes.
+func npmGraph(raw []byte) (*Graph, error) {
 	var lock struct {
 		LockfileVersion int                    `json:"lockfileVersion"`
 		Packages        map[string]lockPkgDeps `json:"packages"`
@@ -74,11 +87,7 @@ func BuildGraph(dir string) (*Graph, error) {
 		return nil, fmt.Errorf("package-lock.json v%d has no packages map (npm <7?)", lock.LockfileVersion)
 	}
 
-	g := &Graph{
-		Roots:    map[string]bool{},
-		Edges:    map[string]map[string]bool{},
-		Versions: map[string]map[string]bool{},
-	}
+	g := newGraph()
 	for path, p := range lock.Packages {
 		// The root project is the "" key: its declared deps are the Roots.
 		if path == "" {
@@ -96,16 +105,10 @@ func BuildGraph(dir string) (*Graph, error) {
 			continue
 		}
 		if p.Version != "" {
-			if g.Versions[name] == nil {
-				g.Versions[name] = map[string]bool{}
-			}
-			g.Versions[name][p.Version] = true
+			g.addVersion(name, p.Version)
 		}
 		for _, dep := range p.allDeps() {
-			if g.Edges[name] == nil {
-				g.Edges[name] = map[string]bool{}
-			}
-			g.Edges[name][dep] = true
+			g.addEdge(name, dep)
 		}
 	}
 	return g, nil
