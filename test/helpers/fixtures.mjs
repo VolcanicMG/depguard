@@ -2,7 +2,8 @@
 // NOT installed (and nothing gets installed for these suites), so tests copy a
 // recorded lockfile + node_modules layout into a temp dir and, where guard
 // shells out to a package manager, put a no-op stand-in on PATH.
-import { cpSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, delimiter } from 'node:path';
 
@@ -14,7 +15,7 @@ const FIXTURES = join(import.meta.dirname, '..', 'fixtures');
  * QA_FEATURES=lockgraph,unused,provenance enables them locally against a
  * scratch merge of the role branch.
  */
-const MERGED = new Set(['provenance', 'unused']);
+const MERGED = new Set(['provenance', 'unused', 'lockgraph']);
 
 /**
  * @param {'lockgraph'|'unused'|'provenance'} feature
@@ -38,14 +39,52 @@ export function copyFixture(rel) {
 /**
  * A PATH whose first dir holds no-op stand-ins for `names` (each exits 0), so
  * `guard install` drives its real pre/post-install logic over a fixture tree
- * without a real package manager touching anything.
+ * without a real package manager touching anything. Each call is logged, so a
+ * test can prove a manager was never started.
  * @param {string[]} names - executables to stand in for (e.g. ['pnpm'])
- * @returns {{ env: { PATH: string }, cleanup: () => void }}
+ * @returns {{ env: { PATH: string }, calls: () => string[], cleanup: () => void }}
  */
 export function shimPath(names) {
   const bin = mkdtempSync(join(tmpdir(), 'depguard-shim-'));
-  for (const n of names) writeFileSync(join(bin, n), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-  return { env: { PATH: bin + delimiter + process.env.PATH }, cleanup: () => rmSync(bin, { recursive: true, force: true }) };
+  const log = join(bin, 'calls.log');
+  for (const n of names) writeFileSync(join(bin, n), `#!/bin/sh\necho "${n} $*" >> '${log}'\nexit 0\n`, { mode: 0o755 });
+  return {
+    env: { PATH: bin + delimiter + process.env.PATH },
+    calls: () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : []),
+    cleanup: () => rmSync(bin, { recursive: true, force: true }),
+  };
+}
+
+/**
+ * Run guard on a real PTY (util-linux `script`) and type `input` into it — the
+ * only way to reach the interactive approval prompt, which needs a terminal on
+ * stdin. stdout and stderr arrive merged, as a human would see them.
+ * @param {string} guardBin - path to the guard binary
+ * @param {string} dir - project dir (cwd)
+ * @param {string[]} args - guard CLI args (shell-quoted here)
+ * @param {string} input - keystrokes, e.g. 'y\nv\ny\n'
+ * @param {Record<string,string>} [env] - extra env
+ * @returns {Promise<{ code: number, out: string }>}
+ */
+export function guardTTY(guardBin, dir, args, input, env = {}) {
+  const q = (a) => `'${a.replace(/'/g, `'\\''`)}'`;
+  return new Promise((resolve) => {
+    const p = spawn('script', ['-qec', [guardBin, ...args].map(q).join(' '), '/dev/null'], { cwd: dir, env: { ...process.env, ...env } });
+    let out = '';
+    p.stdout.on('data', (d) => (out += d));
+    p.stderr.on('data', (d) => (out += d));
+    p.on('close', (code) => resolve({ code, out: plain(out).replace(/\r/g, '') }));
+    p.stdin.end(input);
+  });
+}
+
+/** Does this machine have util-linux `script` (a PTY for prompt tests)? */
+export function hasScript() {
+  try {
+    return execFileSync('script', ['--version'], { stdio: 'pipe' }).toString().includes('util-linux');
+  } catch {
+    return false;
+  }
 }
 
 /** Write `files` ({relPath: content}) under dir, creating parent dirs. */
