@@ -604,3 +604,30 @@ func TestPrintScanReportCapsHugeCommand(t *testing.T) {
 		t.Error("short command altered")
 	}
 }
+
+// N1: inputs where pnpm would see "esbuild" in neverBuiltDependencies but a
+// line reader might not. With pnpm 9 (builds all) esbuild must stay blocked,
+// or the config must be refused outright — never silently allowed.
+func TestPnpmPolicyNeverNarrowerThanPnpm(t *testing.T) {
+	for name, ws := range map[string]string{
+		"BOM":                        "\ufeffneverBuiltDependencies:\n  - esbuild\n",
+		"escaped double-quoted item": "neverBuiltDependencies:\n  - \"\\x65sbuild\"\n",
+		"escaped double-quoted key":  "\"neverBuilt\\x44ependencies\":\n  - esbuild\n",
+		"top-level flow mapping":     "{neverBuiltDependencies: [esbuild]}\n",
+		"complex key":                "? neverBuiltDependencies\n: [esbuild]\n",
+		"merge key":                  "<<: {neverBuiltDependencies: [esbuild]}\n",
+		"anchor + alias":             "&x neverBuiltDependencies: [esbuild]\n",
+		"tag":                        "!!map {neverBuiltDependencies: [esbuild]}\n",
+		"directive":                  "%YAML 1.2\n---\nneverBuiltDependencies: [esbuild]\n",
+	} {
+		allow, problem := pnpmBuildPolicy(writePolicyDir(t, `{}`, ws, "9.0.0"))
+		if allow("esbuild") {
+			t.Errorf("%s: esbuild allowed (problem=%q) — pnpm would block it", name, problem)
+		}
+	}
+	// The plain form still works (and blocks only esbuild).
+	allow, problem := pnpmBuildPolicy(writePolicyDir(t, `{}`, "neverBuiltDependencies:\n  - esbuild\n", "9.0.0"))
+	if problem != "" || allow("esbuild") || !allow("other") {
+		t.Errorf("plain never-list: problem=%q esbuild=%v other=%v", problem, allow("esbuild"), allow("other"))
+	}
+}

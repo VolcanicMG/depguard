@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -485,6 +486,10 @@ func pnpmBuildPolicy(dir string) (allow func(name string) bool, problem string) 
 		}
 	}
 	if ws, err := os.ReadFile(filepath.Join(dir, "pnpm-workspace.yaml")); err == nil {
+		ws = bytes.TrimPrefix(ws, []byte("\xef\xbb\xbf")) // pnpm's YAML reader skips a BOM too
+		if why := yamlBeyondReach(ws); why != "" {
+			return none, "pnpm-workspace.yaml " + why + " — guard can't read it exactly"
+		}
 		for _, key := range pnpmBuildKeys {
 			l, present, understood := yamlTopList(ws, key)
 			switch {
@@ -599,6 +604,25 @@ func yamlTopList(raw []byte, key string) (list []string, present, understood boo
 		list = append(list, item)
 	}
 	return list, present, understood
+}
+
+// yamlBeyondReach names YAML syntax that could make pnpm see a build key or
+// value guard's line reader doesn't (so guard's never-list could be NARROWER
+// than pnpm's): a top-level flow mapping, complex key, merge key, directive,
+// anchor, alias or tag, or a double-quoted scalar/key with an escape. ""
+// when none is present.
+func yamlBeyondReach(raw []byte) string {
+	for _, ln := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		for _, p := range []string{"{", "?", "<<", "%", "&", "*", "!"} {
+			if strings.HasPrefix(ln, p) {
+				return "has a top-level " + strconv.Quote(p) + " construct"
+			}
+		}
+		if q := strings.IndexByte(ln, '"'); q >= 0 && strings.Contains(ln[q:], "\\") {
+			return "has an escape in a double-quoted string"
+		}
+	}
+	return ""
 }
 
 // stripYAMLComment drops a trailing " #…" (or a whole "#…") comment.
