@@ -14,7 +14,7 @@ const FIXTURES = join(import.meta.dirname, '..', 'fixtures');
  * QA_FEATURES=lockgraph,unused,provenance enables them locally against a
  * scratch merge of the role branch.
  */
-const MERGED = new Set(['provenance']);
+const MERGED = new Set(['provenance', 'unused']);
 
 /**
  * @param {'lockgraph'|'unused'|'provenance'} feature
