@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
+	"strings"
 	"testing"
 )
 
@@ -216,5 +218,30 @@ func TestPnpmLayoutFailsClosed(t *testing.T) {
 	write(t, dir, "node_modules/.modules.yaml", "nodeLinker: isolated\nvirtualStoreDir: .pnpm\n")
 	if got, err := ScriptEntries(dir, "pnpm"); err != nil || len(got) != 1 {
 		t.Errorf("default layout: %v %v", got, err)
+	}
+}
+
+// L-3: lockfile packages with NO matching store dir is a layout we don't
+// understand (fail closed), and store dirs nobody claimed are listed.
+func TestPnpmZeroMatchAndUnmatched(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "pnpm-lock.yaml", pnpmV9Lock)
+	mk(t, dir, "node_modules/.pnpm/somethingelse@1.0.0/node_modules/somethingelse", "")
+	if _, err := ScriptEntries(dir, "pnpm"); !errors.Is(err, ErrPnpmLayout) {
+		t.Errorf("zero matches: err = %v, want ErrPnpmLayout", err)
+	}
+	long := "very-long-scope+" + strings.Repeat("x", 90) + "_0123456789abcdef0123456789abcdef"
+	mk(t, dir, "node_modules/.pnpm/esbuild@0.20.0/node_modules/esbuild", "")
+	mk(t, dir, "node_modules/.pnpm/"+long+"/node_modules/@s/longpkg", "")
+	mk(t, dir, "node_modules/.pnpm/node_modules/hoisted", "")
+	got := PnpmUnmatched(dir)
+	want := []string{
+		"node_modules/.pnpm/" + long + "/node_modules/@s/longpkg",
+		"node_modules/.pnpm/somethingelse@1.0.0/node_modules/somethingelse",
+	}
+	sort.Strings(got)
+	sort.Strings(want)
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("unmatched = %v\nwant %v", got, want)
 	}
 }

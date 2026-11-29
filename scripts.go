@@ -171,6 +171,20 @@ func handleScripts(dir, manager string, cfg config.Config, appr *approvals.File)
 		}
 	}
 
+	if manager == "pnpm" {
+		var unmatched []string
+		for _, rel := range lockfile.PnpmUnmatched(dir) {
+			if sc, err := scanner.ReadScripts(filepath.Join(dir, rel)); err == nil && len(sc) > 0 {
+				unmatched = append(unmatched, rel)
+			}
+		}
+		if len(unmatched) > 0 {
+			fmt.Fprintf(os.Stderr, "\nguard: %d pnpm store package(s) with install scripts match no lockfile entry (e.g. a name pnpm shortened with a hash) — not run:\n", len(unmatched))
+			for _, rel := range unmatched {
+				fmt.Fprintln(os.Stderr, "   ", printable(rel))
+			}
+		}
+	}
 	if len(notAllowed) > 0 {
 		fmt.Fprintf(os.Stderr, "\nguard: %d package(s) have build scripts pnpm's policy does not allow (onlyBuiltDependencies) — not run:\n", len(notAllowed))
 		for _, k := range notAllowed {

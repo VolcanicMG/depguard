@@ -568,3 +568,16 @@ func mustLook(t *testing.T, bin string) string {
 	}
 	return p
 }
+
+// L-3: a script-bearing store package no lockfile entry matched is reported as
+// not run.
+func TestHandleScriptsListsUnmatchedPnpm(t *testing.T) {
+	t.Setenv("PATH", "")
+	dir := pnpmScriptProject(t, "{integrity: sha512-E}", `{"pnpm":{"onlyBuiltDependencies":["esb"]}}`)
+	makeScriptPkg(t, dir, ".pnpm/hashed_0123456789abcdef/node_modules/hidden")
+	appr, _ := approvals.Load(dir)
+	_, stderr := captureStd(t, func() { _ = handleScripts(dir, "pnpm", config.Config{}, appr) })
+	if !strings.Contains(stderr, "match no lockfile entry") || !strings.Contains(stderr, "hashed_0123456789abcdef/node_modules/hidden") {
+		t.Errorf("unmatched store package not reported:\n%s", stderr)
+	}
+}

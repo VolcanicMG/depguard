@@ -49,8 +49,8 @@ func ScriptEntries(dir, manager string) ([]Entry, error) {
 // real dirs (each its own copy) and yields one Entry per dir.
 //
 // ponytail: dir names pnpm shortened with a hash (keys >120 chars) aren't
-// matched, so those packages' scripts simply don't run; decode depPathToFilename
-// if that ever matters.
+// matched, so those packages' scripts don't run (PnpmUnmatched lists them);
+// decode depPathToFilename if that ever matters.
 func pnpmScriptEntries(dir string) ([]Entry, error) {
 	raw, err := os.ReadFile(filepath.Join(dir, "pnpm-lock.yaml"))
 	if err != nil {
@@ -73,14 +73,27 @@ func pnpmScriptEntries(dir string) ([]Entry, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out []Entry
-	for _, p := range bindableIntegrity(pkgs) {
+	bindable := bindableIntegrity(pkgs)
+	out, _ := pnpmMatch(bindable, store)
+	if len(bindable) > 0 && len(out) == 0 {
+		return nil, fmt.Errorf("%w: the lockfile lists %d package(s) but none matched a node_modules/.pnpm dir", ErrPnpmLayout, len(bindable))
+	}
+	return out, nil
+}
+
+// pnpmMatch pairs lockfile packages with virtual-store dirs by name
+// ("<flat>@<ver>", optionally "_peers" / "(peers)"), returning the entries and
+// the store dirs no package claimed.
+func pnpmMatch(pkgs []Pkg, store []os.DirEntry) (out []Entry, unmatched []string) {
+	claimed := map[string]bool{}
+	for _, p := range pkgs {
 		want := strings.ReplaceAll(p.Name, "/", "+") + "@" + p.Version
 		for _, d := range store {
 			n := d.Name()
 			if !d.IsDir() || (n != want && !strings.HasPrefix(n, want+"_") && !strings.HasPrefix(n, want+"(")) {
 				continue
 			}
+			claimed[n] = true
 			out = append(out, Entry{
 				Name:      p.Name,
 				Version:   p.Version,
@@ -89,7 +102,54 @@ func pnpmScriptEntries(dir string) ([]Entry, error) {
 			})
 		}
 	}
-	return out, nil
+	for _, d := range store {
+		if n := d.Name(); d.IsDir() && n != "node_modules" && !claimed[n] {
+			unmatched = append(unmatched, n)
+		}
+	}
+	return out, unmatched
+}
+
+// PnpmUnmatched lists the real package dirs (relative paths) inside virtual
+// store dirs that no lockfile entry matched — typically names pnpm shortened
+// with a hash (keys over 120 chars). Their scripts never run; the caller says
+// so. Symlinks (a package's deps) are skipped: only the store's own copy counts.
+func PnpmUnmatched(dir string) []string {
+	raw, err := os.ReadFile(filepath.Join(dir, "pnpm-lock.yaml"))
+	if err != nil {
+		return nil
+	}
+	pkgs, _, err := parsePnpm(raw)
+	if err != nil {
+		return nil
+	}
+	storeDir := filepath.Join(dir, "node_modules", ".pnpm")
+	store, err := os.ReadDir(storeDir)
+	if err != nil {
+		return nil
+	}
+	_, unmatched := pnpmMatch(bindableIntegrity(pkgs), store)
+	var out []string
+	for _, n := range unmatched {
+		base := filepath.ToSlash(filepath.Join("node_modules", ".pnpm", n, "node_modules"))
+		names, _ := os.ReadDir(filepath.Join(dir, base))
+		for _, d := range names {
+			if !d.IsDir() { // symlinks report as non-dirs here
+				continue
+			}
+			if !strings.HasPrefix(d.Name(), "@") {
+				out = append(out, base+"/"+d.Name())
+				continue
+			}
+			scoped, _ := os.ReadDir(filepath.Join(dir, base, d.Name()))
+			for _, sc := range scoped {
+				if sc.IsDir() {
+					out = append(out, base+"/"+d.Name()+"/"+sc.Name())
+				}
+			}
+		}
+	}
+	return out
 }
 
 // ErrPnpmLayout: the install isn't pnpm's default isolated layout (store dirs
