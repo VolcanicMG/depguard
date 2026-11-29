@@ -300,7 +300,7 @@ Only packages with an **approved** install script ever enter the box. It is both
      --network none \          # no phone line (or sinkhole mode, below)
      --read-only \             # can't modify the image
      --tmpfs /tmp \            # scratch only
-     -v ./node_modules/pkg:/work:rw \   # ONLY this package dir
+     --mount type=bind,source=./node_modules/pkg,target=/work \   # ONLY this package dir
      -w /work \
      --cap-drop ALL \          # no special powers
      --user <non-root> \       # os.Getuid(), not root
@@ -312,8 +312,12 @@ Only packages with an **approved** install script ever enter the box. It is both
 
 **Which directory is writable is itself attacker-influenced** — it comes from a
 lockfile key. So before anything reads, prompts about or runs a package, the path
-must be relative, `..`-free, under `<project>/node_modules`, and resolve with **no
-symlink** (`box.PkgDir`; also enforced for uncontained runs). And the box never
+must match the package-path grammar `(<seg>/)*node_modules/<npm-name>` (npm
+workspace keys like `packages/x/node_modules/y` included; no `.`, `..`, empty
+segment, `\`, `:` or `,`), and every component under the project root is
+`Lstat`'d — **no symlink anywhere** (`lockfile.ValidPath` + `box.PkgDir`; also
+enforced for uncontained runs). Mounts are passed as `--mount type=bind,…`, never a
+`-v src:dst:mode` string a `:` in a path could rewrite. And the box never
 writes the original files: they're moved aside as the restore copy and the script
 runs on a **fresh copy** (new inodes), so a pnpm package's hardlinks into the global
 store can't carry a write out to every other project. Restore renames the original

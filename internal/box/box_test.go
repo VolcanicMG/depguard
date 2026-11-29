@@ -495,7 +495,10 @@ func TestRunUncontainedBoundsOutput(t *testing.T) {
 func TestRunArgsNpmUnchanged(t *testing.T) {
 	s := npmSpec("img", false, "/proj", "node_modules/pkg")
 	s.name = "N"
-	got := runArgs(s, "/tmp/sec.json")
+	got, err := runArgs(s, "/tmp/sec.json")
+	if err != nil {
+		t.Fatal(err)
+	}
 	want := []string{
 		"run", "--rm", "--name", "N",
 		"--network", "none",
@@ -508,8 +511,8 @@ func TestRunArgsNpmUnchanged(t *testing.T) {
 		"-e", "npm_config_audit=false",
 		"-e", "npm_config_fund=false",
 		"-e", "CI=true",
-		"-v", "/proj/node_modules:/app/node_modules:ro",
-		"-v", "/proj/node_modules/pkg:/app/node_modules/pkg:rw",
+		"--mount", "type=bind,source=/proj/node_modules,target=/app/node_modules,readonly",
+		"--mount", "type=bind,source=/proj/node_modules/pkg,target=/app/node_modules/pkg",
 		"-w", "/app/node_modules/pkg",
 		"--cap-drop", "ALL",
 		"--security-opt", "no-new-privileges",
@@ -527,7 +530,7 @@ func TestRunArgsNpmUnchanged(t *testing.T) {
 	if s := npmSpec("img", true, "/proj", "node_modules/pkg"); !strings.HasPrefix(s.script, "exec strace ") {
 		t.Error("traced npm run is not wrapped in strace")
 	}
-	if a := runArgs(s, ""); strings.Contains(strings.Join(a, " "), "seccomp=") {
+	if a, _ := runArgs(s, ""); strings.Contains(strings.Join(a, " "), "seccomp=") {
 		t.Error("an empty seccomp path must omit the flag")
 	}
 }
@@ -536,11 +539,15 @@ func TestRunArgsNpmUnchanged(t *testing.T) {
 // index, same hardening as npm, traced through the same strace wrapper.
 func TestRunArgsPyBuild(t *testing.T) {
 	s := pySpec("img", true, "/host/stash", "pkg-1.0.tar.gz")
-	a := strings.Join(runArgs(s, "/tmp/sec.json"), " ")
+	args, err := runArgs(s, "/tmp/sec.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := strings.Join(args, " ")
 	for _, want := range []string{
 		"--network none", "--read-only", "--tmpfs /tmp:size=1g", "--tmpfs /home/node:size=64m",
 		"-e HOME=/home/node", "-e PIP_NO_INDEX=1", "-e PIP_NO_CACHE_DIR=1", "-e PIP_DISABLE_PIP_VERSION_CHECK=1",
-		"-v /host/stash:/stash:ro", "-w /tmp", "--cap-drop ALL", "--security-opt no-new-privileges",
+		"--mount type=bind,source=/host/stash,target=/stash,readonly", "-w /tmp", "--cap-drop ALL", "--security-opt no-new-privileges",
 		"--pids-limit 512", "--security-opt seccomp=/tmp/sec.json",
 		`pip wheel --no-index --find-links /stash --no-deps --no-cache-dir -w /tmp/out "/stash/pkg-1.0.tar.gz"`,
 	} {
@@ -548,7 +555,7 @@ func TestRunArgsPyBuild(t *testing.T) {
 			t.Errorf("py build args missing %q:\n%s", want, a)
 		}
 	}
-	if !strings.HasPrefix(s.script, "exec strace ") || strings.Contains(a, ":rw") {
+	if !strings.HasPrefix(s.script, "exec strace ") || strings.Count(a, "--mount") != strings.Count(a, ",readonly") {
 		t.Errorf("py build must be traced and mount nothing writable: %s", a)
 	}
 }
@@ -613,12 +620,28 @@ func TestPkgDirContainment(t *testing.T) {
 			t.Errorf("PkgDir(%q) = %q, want %q", rel, got, real)
 		}
 	}
+	if err := os.MkdirAll(filepath.Join(proj, "packages", "web", "node_modules", "@s", "w"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"packages/web/node_modules/@s/w"} { // npm workspace key (Amendment 1)
+		if _, err := PkgDir(proj, rel); err != nil {
+			t.Errorf("PkgDir(%q) refused a workspace package dir: %v", rel, err)
+		}
+	}
 	for _, rel := range []string{
 		"node_modules/../src",                  // climbs out
 		"node_modules/ok/../../src",            // climbs out mid-path
 		"node_modules/ok/..",                   // trailing ..
+		"node_modules/./ok",                    // "." segment
+		"node_modules//ok",                     // empty segment
+		"node_modules/ok/",                     // trailing empty segment
+		`node_modules\ok`,                      // backslash
+		"node_modules/a:b",                     // ':' would rewrite a -v spec
+		"node_modules/a,readonly=0",            // ',' would inject a --mount field
+		"node_modules/.bin",                    // not a package name
 		"src",                                  // not under node_modules
 		"",                                     // the project root itself
+		"node_modules",                         // no package
 		filepath.Join(proj, "node_modules/ok"), // absolute
 		"node_modules/evil",                    // symlink pointing outside
 		"node_modules/alias",                   // symlink, even to an inside dir
@@ -626,6 +649,19 @@ func TestPkgDirContainment(t *testing.T) {
 		if got, err := PkgDir(proj, rel); err == nil {
 			t.Errorf("PkgDir(%q) = %q, want refusal", rel, got)
 		}
+	}
+}
+
+// A path that can't be expressed as a --mount field is refused, never quoted
+// into a different spec.
+func TestMountArgRefusesSeparators(t *testing.T) {
+	for _, src := range []string{"/p/a,readonly=false", `/p/a"b`, "/p/a\nb"} {
+		if _, err := (mount{src: src, dst: "/x"}).arg(); err == nil {
+			t.Errorf("mount %q accepted", src)
+		}
+	}
+	if a, err := (mount{src: "/p/has:colon", dst: "/x", ro: true}).arg(); err != nil || a != "type=bind,source=/p/has:colon,target=/x,readonly" {
+		t.Errorf("colon path: %q %v", a, err)
 	}
 }
 

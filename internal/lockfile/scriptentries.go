@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode"
 )
 
 // ErrBerryScripts: yarn Berry lifecycle-script approval is deferred — its
@@ -185,4 +186,50 @@ func isBerry(raw []byte) bool {
 		}
 	}
 	return false
+}
+
+// ValidPath reports whether rel is a plain package path as a lockfile or the
+// virtual store spells it: (<seg>/)*node_modules/<npm-name>, '/'-separated,
+// with no empty, "." or ".." segment and no '\\', ':', ',' or control byte
+// anywhere. Paths come from attacker-writable lockfile keys and end up as
+// mount sources, so this is a grammar, not a cleanup.
+func ValidPath(rel string) bool {
+	segs := strings.Split(rel, "/")
+	for _, s := range segs {
+		if s == "" || s == "." || s == ".." || strings.ContainsAny(s, "\\:,") || strings.IndexFunc(s, unicode.IsControl) >= 0 {
+			return false
+		}
+	}
+	n := len(segs)
+	if n >= 2 && segs[n-2] == "node_modules" && !strings.HasPrefix(segs[n-1], "@") && validNpmName(segs[n-1]) {
+		return true
+	}
+	return n >= 3 && segs[n-3] == "node_modules" && validNpmName(segs[n-2]+"/"+segs[n-1])
+}
+
+// validNpmName reports whether name is an npm package name: "[@scope/]name",
+// each part 1+ of [A-Za-z0-9._~-] not starting with '.', at most 214 bytes.
+// (Legacy names may carry capitals, so case is not enforced.)
+func validNpmName(name string) bool {
+	if name == "" || len(name) > 214 {
+		return false
+	}
+	if strings.HasPrefix(name, "@") {
+		scope, rest, ok := strings.Cut(name[1:], "/")
+		return ok && npmNamePart(scope) && npmNamePart(rest)
+	}
+	return npmNamePart(name)
+}
+
+func npmNamePart(p string) bool {
+	if p == "" || p[0] == '.' {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.IndexByte("._~-", c) >= 0) {
+			return false
+		}
+	}
+	return true
 }

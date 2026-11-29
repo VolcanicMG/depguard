@@ -198,7 +198,7 @@ bump them by hand, so a later `npm install` can't pull a freshly-compromised pat
 |---|---|
 | Ignore-scripts (`guard` + `.npmrc`) | install-time code execution, the #1 npm attack vector — even via plain npm |
 | Static scan at approval | network, child_process, secret-path, and eval signals, **plus LLM/agent-injection** (prompt-injection prose, Trojan-Source bidi, zero-width hiding) for when an agent reviews your deps |
-| Boxed + traced script run | exfil from approved scripts — the container both **cages and watches** (detail below); the writable dir must be a real, symlink-free path under `node_modules`, and is a fresh copy so pnpm-store hardlinks can't be written through |
+| Boxed + traced script run | exfil from approved scripts — the container both **cages and watches** (detail below); the writable dir must be a plain `node_modules` package path with no symlink in it, and is a fresh copy so pnpm-store hardlinks can't be written through |
 | pip: wheels only, sdists trial-built | a Python sdist's `setup.py` / build backend: never run by pip until guard has scanned it (Python set), you approved it once (bound to its sha256), and a **boxed + traced trial build** came back clean — `--allow-sdist` |
 
 When you approve a script, it runs in a **digest-pinned container**: no network, no

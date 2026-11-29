@@ -20,10 +20,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"time"
 
+	"depguard/internal/lockfile"
 	"depguard/internal/trace"
 )
 
@@ -390,31 +390,34 @@ func restore(pkgDir, backupDir string) (keepBackup bool, err error) {
 
 // PkgDir resolves a lockfile-relative package path to the directory a script
 // may run in, or refuses it. The path comes from an attacker-writable lockfile
-// key, so it must be relative, free of "..", start with node_modules/, and
-// contain NO symlink: the resolved directory has to be exactly that path under
-// <projectDir>/node_modules. Anything else would aim the rw mount (or an
-// uncontained run) at a directory outside the dependency tree.
+// key, so it must match the plain package-path grammar (lockfile.ValidPath:
+// (<seg>/)*node_modules/<npm-name>, no "."/".."/empty segment, no \ : ,) and
+// every component under the project root must be a real directory — Lstat'd,
+// never a symlink. Anything else could aim the rw mount (or an uncontained run)
+// outside the dependency tree.
 func PkgDir(projectDir, relPath string) (string, error) {
-	slash := filepath.ToSlash(relPath)
-	if filepath.IsAbs(relPath) || !strings.HasPrefix(slash, "node_modules/") || slices.Contains(strings.Split(slash, "/"), "..") {
-		return "", fmt.Errorf("refusing script dir %q: not a plain path under node_modules", relPath)
+	if !lockfile.ValidPath(relPath) {
+		return "", fmt.Errorf("refusing script dir %q: not a plain node_modules package path", relPath)
 	}
 	root, err := filepath.EvalSymlinks(projectDir)
 	if err != nil {
 		return "", err
 	}
-	want := filepath.Join(root, relPath)
-	real, err := filepath.EvalSymlinks(want)
-	if err != nil {
-		return "", err
+	cur := root
+	for _, seg := range strings.Split(relPath, "/") {
+		cur = filepath.Join(cur, seg)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			return "", err // includes not-exist: not unpacked here
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("refusing script dir %q: %s is a symlink", relPath, cur)
+		}
+		if !fi.IsDir() {
+			return "", fmt.Errorf("refusing script dir %q: %s is not a directory", relPath, cur)
+		}
 	}
-	if real != want || !strings.HasPrefix(real, filepath.Join(root, "node_modules")+string(filepath.Separator)) {
-		return "", fmt.Errorf("refusing script dir %q: it resolves through a symlink to %s", relPath, real)
-	}
-	if fi, err := os.Stat(real); err != nil || !fi.IsDir() {
-		return "", fmt.Errorf("refusing script dir %q: not a directory", relPath)
-	}
-	return real, nil
+	return cur, nil
 }
 
 // isolate moves pkgDir aside to backupDir and puts a fresh copy (new inodes)
@@ -523,7 +526,7 @@ type runSpec struct {
 	name    string   // container name, so a timed-out run can be force-removed
 	tmpfs   []string // --tmpfs values
 	env     []string // -e values
-	mounts  []string // -v values
+	mounts  []mount
 	workdir string
 	image   string
 	script  string // already wrapped by tracedScript when traced
@@ -572,12 +575,12 @@ func npmSpec(image string, traced bool, projectDir, relPath string) runSpec {
 			"npm_config_fund=false",
 			"CI=true",
 		},
-		mounts: []string{
+		mounts: []mount{
 			// Whole dep tree readable (sibling resolution), nothing else.
-			filepath.Join(projectDir, "node_modules") + ":/app/node_modules:ro",
+			{src: filepath.Join(projectDir, "node_modules"), dst: "/app/node_modules", ro: true},
 			// The nested rw bind overrides the ro parent for this one subtree:
 			// the script can only write its own package.
-			pkgDir + ":" + workDir + ":rw",
+			{src: pkgDir, dst: workDir},
 		},
 		workdir: workDir,
 		image:   image,
@@ -608,11 +611,31 @@ func pySpec(image string, traced bool, stashDir, sdistName string) runSpec {
 			"PIP_NO_INDEX=1",
 			"PIP_FIND_LINKS=/stash", // build-isolation installs see the stash too
 		},
-		mounts:  []string{stashDir + ":/stash:ro"},
+		mounts:  []mount{{src: stashDir, dst: "/stash", ro: true}},
 		workdir: "/tmp",
 		image:   image,
 		script:  script,
 	}
+}
+
+// mount is one bind mount, rendered as --mount (never a "-v src:dst:mode"
+// string, where a ':' in a path rewrites the spec).
+type mount struct {
+	src, dst string
+	ro       bool
+}
+
+// arg renders the --mount value, refusing paths that carry a --mount field
+// separator (it is CSV: ',' and '"' would inject fields).
+func (m mount) arg() (string, error) {
+	if strings.ContainsAny(m.src+m.dst, ",\"\n\r") {
+		return "", fmt.Errorf("refusing mount %q: path contains a mount-spec separator", m.src)
+	}
+	a := "type=bind,source=" + m.src + ",target=" + m.dst
+	if m.ro {
+		a += ",readonly"
+	}
+	return a, nil
 }
 
 func containerName() string {
@@ -622,7 +645,7 @@ func containerName() string {
 // runArgs assembles the `docker run` argv for a spec: the spec's own pieces
 // inside the fixed hardening. seccompPath "" omits the profile (fail open on a
 // non-critical extra — the cage still holds without it).
-func runArgs(s runSpec, seccompPath string) []string {
+func runArgs(s runSpec, seccompPath string) ([]string, error) {
 	args := []string{
 		"run", "--rm", "--name", s.name,
 		"--network", "none", // no phone line
@@ -635,7 +658,11 @@ func runArgs(s runSpec, seccompPath string) []string {
 		args = append(args, "-e", e)
 	}
 	for _, m := range s.mounts {
-		args = append(args, "-v", m)
+		a, err := m.arg()
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, "--mount", a)
 	}
 	args = append(args,
 		"-w", s.workdir,
@@ -651,7 +678,7 @@ func runArgs(s runSpec, seccompPath string) []string {
 	if seccompPath != "" {
 		args = append(args, "--security-opt", "seccomp="+seccompPath)
 	}
-	return append(args, s.image, "sh", "-c", s.script)
+	return append(args, s.image, "sh", "-c", s.script), nil
 }
 
 // execBox runs one spec under the wall-clock kill with bounded sinks and returns
@@ -662,7 +689,11 @@ func execBox(runtime string, s runSpec, traced bool) (res Result, traceTruncated
 	// own. On timeout the docker CLI is killed and the --rm container torn down.
 	ctx, cancel := context.WithTimeout(context.Background(), boxTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, runtime, runArgs(s, ensureSeccompProfile())...)
+	args, err := runArgs(s, ensureSeccompProfile())
+	if err != nil {
+		return Result{}, false, err
+	}
+	cmd := exec.CommandContext(ctx, runtime, args...)
 	// Both sinks are BOUNDED: a script that prints forever must not grow guard's
 	// heap without limit. When untraced there is no separate trace stream, so
 	// stdout and stderr both land in the output buffer as before.

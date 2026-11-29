@@ -192,3 +192,28 @@ func TestScriptEntriesUsesGivenManager(t *testing.T) {
 		t.Error("pip must be refused")
 	}
 }
+
+// The package-path grammar every script dir must match (contract #12, S2).
+func TestValidPath(t *testing.T) {
+	for _, ok := range []string{
+		"node_modules/a", "node_modules/@s/a", "node_modules/a/node_modules/@s/b",
+		"packages/web/node_modules/a", // npm workspace key
+		"node_modules/.pnpm/@s+a@1.0.0_react@18.2.0/node_modules/@s/a",
+		"node_modules/Legacy_Name", "node_modules/a.b-c~d",
+	} {
+		if !ValidPath(ok) {
+			t.Errorf("ValidPath(%q) = false, want true", ok)
+		}
+	}
+	for _, bad := range []string{
+		"", "node_modules", "node_modules/", "/node_modules/a", "node_modules//a",
+		"node_modules/../a", "node_modules/a/..", "node_modules/./a", "../node_modules/a",
+		"node_modules/.bin", "node_modules/@s", "node_modules/@s/.x", "node_modules/@/a",
+		"node_modules/a:b", "node_modules/a,b", `node_modules\a`, "node_modules/a\x1b",
+		"src/a", "node_modules/a/src", "node_modules/a b",
+	} {
+		if ValidPath(bad) {
+			t.Errorf("ValidPath(%q) = true, want false", bad)
+		}
+	}
+}
