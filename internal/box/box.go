@@ -479,7 +479,13 @@ func Run(runtime, image string, traced, strict bool, projectDir, relPath string)
 		}
 	}()
 
-	res, traceTruncated, err := execBox(runtime, npmSpec(image, traced, projectDir, relPath), traced)
+	spec, err := npmSpec(image, traced, projectDir, relPath)
+	if err != nil {
+		keep, rerr := restore(pkgDir, backupDir)
+		keepBackup = keep
+		return Result{}, errors.Join(err, rerr)
+	}
+	res, traceTruncated, err := execBox(runtime, spec, traced)
 	if err != nil {
 		return res, err
 	}
@@ -534,7 +540,13 @@ type runSpec struct {
 
 // npmSpec is the install-script run: the project's node_modules read-only (for
 // sibling resolution) and only the package's own dir writable.
-func npmSpec(image string, traced bool, projectDir, relPath string) runSpec {
+//
+// The package's OWN nested node_modules is bound read-only over the rw mount:
+// entries run in path order, so without it a parent's script could swap a
+// nested dependency's dir for a symlink to a host path before that dependency's
+// own run mounts it (or rewrite the dependency's install script). A nested
+// node_modules that is itself a symlink is refused outright.
+func npmSpec(image string, traced bool, projectDir, relPath string) (runSpec, error) {
 	pkgDir := filepath.Join(projectDir, relPath)
 	// Keep the node_modules dir name in the container path so Node's
 	// upward require() resolution finds siblings naturally.
@@ -561,7 +573,7 @@ func npmSpec(image string, traced bool, projectDir, relPath string) runSpec {
 	if traced {
 		script = tracedScript(script)
 	}
-	return runSpec{
+	spec := runSpec{
 		name:  containerName(),
 		tmpfs: []string{"/tmp:size=512m", "/home/node:size=64m"}, // npm wants a writable HOME for its cache
 		env: []string{
@@ -586,6 +598,17 @@ func npmSpec(image string, traced bool, projectDir, relPath string) runSpec {
 		image:   image,
 		script:  script,
 	}
+	nested := filepath.Join(pkgDir, "node_modules")
+	switch fi, err := os.Lstat(nested); {
+	case os.IsNotExist(err):
+	case err != nil:
+		return runSpec{}, err
+	case !fi.IsDir(): // a symlink or file: never a mount source
+		return runSpec{}, fmt.Errorf("refusing to run %s: its node_modules is not a plain directory", relPath)
+	default:
+		spec.mounts = append(spec.mounts, mount{src: nested, dst: workDir + "/node_modules", ro: true})
+	}
+	return spec, nil
 }
 
 // sdistNameRe is the only sdist filename shape guard hands to the box: it lands

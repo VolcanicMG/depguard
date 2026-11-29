@@ -493,7 +493,10 @@ func TestRunUncontainedBoundsOutput(t *testing.T) {
 // Characterizes the npm box invocation exactly as it was before Run's arg
 // assembly moved into runSpec/runArgs: every hardening flag, in order.
 func TestRunArgsNpmUnchanged(t *testing.T) {
-	s := npmSpec("img", false, "/proj", "node_modules/pkg")
+	s, err := npmSpec("img", false, "/proj", "node_modules/pkg")
+	if err != nil {
+		t.Fatal(err)
+	}
 	s.name = "N"
 	got, err := runArgs(s, "/tmp/sec.json")
 	if err != nil {
@@ -527,7 +530,7 @@ func TestRunArgsNpmUnchanged(t *testing.T) {
 	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
 		t.Errorf("npm args changed:\n got %q\nwant %q", got, want)
 	}
-	if s := npmSpec("img", true, "/proj", "node_modules/pkg"); !strings.HasPrefix(s.script, "exec strace ") {
+	if s, _ := npmSpec("img", true, "/proj", "node_modules/pkg"); !strings.HasPrefix(s.script, "exec strace ") {
 		t.Error("traced npm run is not wrapped in strace")
 	}
 	if a, _ := runArgs(s, ""); strings.Contains(strings.Join(a, " "), "seccomp=") {
@@ -745,5 +748,52 @@ func TestIsolateRestoresWhenCopyFails(t *testing.T) {
 	}
 	if _, err := os.Stat(backup); !os.IsNotExist(err) {
 		t.Error("backup dir left behind after a failed isolate")
+	}
+}
+
+// S1: a parent's script must not be able to rewrite (or symlink away) a nested
+// dependency before that dependency's own run, so the package's own
+// node_modules is bound read-only over its rw mount; a symlinked one is refused.
+func TestNpmSpecNestedNodeModulesReadOnly(t *testing.T) {
+	proj, dir := pkgUnder(t, "a")
+	if err := os.MkdirAll(filepath.Join(dir, "node_modules", "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s, err := npmSpec("img", false, proj, "node_modules/a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := mount{src: filepath.Join(dir, "node_modules"), dst: "/app/node_modules/a/node_modules", ro: true}
+	if last := s.mounts[len(s.mounts)-1]; last != want {
+		t.Errorf("nested mount = %+v, want %+v", last, want)
+	}
+
+	proj2, dir2 := pkgUnder(t, "a")
+	if err := os.Symlink(t.TempDir(), filepath.Join(dir2, "node_modules")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := npmSpec("img", false, proj2, "node_modules/a"); err == nil {
+		t.Error("a symlinked nested node_modules became a mount source")
+	}
+	proj3, _ := pkgUnder(t, "c")
+	if s, err := npmSpec("img", false, proj3, "node_modules/c"); err != nil || len(s.mounts) != 2 {
+		t.Errorf("no nested node_modules: %d mounts, %v (want the 2 base mounts)", len(s.mounts), err)
+	}
+}
+
+// S1: symlinks are refused at ANY component, final or intermediate.
+func TestPkgDirRefusesIntermediateSymlink(t *testing.T) {
+	proj, dir := pkgUnder(t, "real")
+	if err := os.MkdirAll(filepath.Join(dir, "node_modules", "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(dir, filepath.Join(proj, "node_modules", "a")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PkgDir(proj, "node_modules/a/node_modules/b"); err == nil {
+		t.Error("an intermediate symlink (node_modules/a) was followed")
+	}
+	if _, err := PkgDir(proj, "node_modules/real/node_modules/b"); err != nil {
+		t.Errorf("the real path was refused: %v", err)
 	}
 }

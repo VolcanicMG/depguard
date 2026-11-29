@@ -365,3 +365,34 @@ func TestRunRootScriptsNonNpmOnlyNotes(t *testing.T) {
 		t.Error("root script ran under pnpm")
 	}
 }
+
+// S1: a parent runs before its nested dependency; if the nested dir has become
+// a symlink by the time its turn comes, it is refused, never mounted.
+func TestHandleScriptsSkipsNestedTurnedSymlink(t *testing.T) {
+	t.Setenv("PATH", "")
+	dir := t.TempDir()
+	makeScriptPkg(t, dir, "a")
+	outside := t.TempDir()
+	makeScriptPkg(t, outside, "b")
+	if err := os.MkdirAll(filepath.Join(dir, "node_modules", "a", "node_modules"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// What a's script would have planted.
+	if err := os.Symlink(filepath.Join(outside, "node_modules", "b"), filepath.Join(dir, "node_modules", "a", "node_modules", "b")); err != nil {
+		t.Fatal(err)
+	}
+	lock := `{"lockfileVersion":3,"packages":{"":{"name":"r"},` +
+		`"node_modules/a":{"version":"1.0.0","integrity":"sha512-A"},` +
+		`"node_modules/a/node_modules/b":{"version":"1.0.0","integrity":"sha512-B"}}}`
+	os.WriteFile(filepath.Join(dir, "package-lock.json"), []byte(lock), 0o644)
+	appr, _ := approvals.Load(dir)
+	appr.Set("b@1.0.0", approvals.ApprovedUncontained, "", "sha512-B")
+	_, stderr := captureStd(t, func() {
+		if err := handleScripts(dir, "npm", config.Config{}, appr); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if !strings.Contains(stderr, "b@1.0.0 — refusing script dir") {
+		t.Errorf("symlinked nested dep not refused:\n%s", stderr)
+	}
+}

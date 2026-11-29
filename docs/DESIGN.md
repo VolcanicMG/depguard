@@ -317,7 +317,11 @@ workspace keys like `packages/x/node_modules/y` included; no `.`, `..`, empty
 segment, `\`, `:` or `,`), and every component under the project root is
 `Lstat`'d — **no symlink anywhere** (`lockfile.ValidPath` + `box.PkgDir`; also
 enforced for uncontained runs). Mounts are passed as `--mount type=bind,…`, never a
-`-v src:dst:mode` string a `:` in a path could rewrite. And the box never
+`-v src:dst:mode` string a `:` in a path could rewrite. The package's own nested
+`node_modules` is bound **read-only** over its rw mount (a symlinked one is refused):
+entries run parent-first, so otherwise a parent's script could swap a nested
+dependency's dir for a symlink to a host path before that dependency's run mounts
+it, or rewrite the dependency's install script. And the box never
 writes the original files: they're moved aside as the restore copy and the script
 runs on a **fresh copy** (new inodes), so a pnpm package's hardlinks into the global
 store can't carry a write out to every other project. Restore renames the original
