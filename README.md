@@ -426,8 +426,8 @@ others leave.
   protection can't help once you run the code on purpose.
 - `guard install` routes **npm, pnpm, and yarn** through the cooldown proxy
   (manager auto-detected from the lockfile). **Boxed lifecycle-script approval**
-  covers npm, pnpm (only what pnpm's own `onlyBuiltDependencies` policy would build)
-  and yarn classic; under **yarn Berry** scripts stay disabled (`--ignore-scripts`)
+  covers npm and pnpm (only what pnpm's own `onlyBuiltDependencies` policy would
+  build); under **yarn** (classic and Berry) scripts stay disabled (`--ignore-scripts`)
   and guard says so. An entry with no integrity hash (any manager: bundled, git,
   `file:`) re-prompts every time and a yes for it is never saved — there's nothing to
   bind it to, and an unbound approval would match any bytes. An unbound decision
@@ -469,8 +469,10 @@ Directional, not commitments — depguard is **npm-first** today. On the radar:
   Cargo (Rust), and RubyGems. The layered model
   (cooldown, name gate, scan, box, advisory re-check) is ecosystem-agnostic; each needs
   its own registry + lockfile adapter.
-- **yarn Berry script approval.** npm, pnpm and yarn classic get boxed approval; Berry
-  needs a binding hash (its `checksum` is a cache key, not SRI) and a PnP-aware box.
+- **yarn script approval.** npm and pnpm get boxed approval. yarn classic needs a way to
+  prove which lockfile entry a `node_modules` dir really is (a bundled copy can
+  impersonate one); Berry needs a binding hash (its `checksum` is a cache key, not SRI)
+  and a PnP-aware box.
 - **Richer tracing.** A kernel-level **eBPF / Falco**-style probe to complement `strace`
   inside the box.
 - **Deeper provenance.** Verify **Rekor** transparency-log inclusion, the SCT, and **TUF**

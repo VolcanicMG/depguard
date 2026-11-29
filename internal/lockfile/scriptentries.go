@@ -4,17 +4,16 @@ package lockfile
 // approval flow needs each installed package's REAL directory plus the hash its
 // decision binds to — and where that directory lives depends on the manager:
 //
-//	npm          package-lock keys            node_modules/a/node_modules/b
-//	pnpm         lockfile + virtual store      node_modules/.pnpm/<flat>@<ver>[_peers]/node_modules/<name>
-//	yarn classic node_modules walk ↔ yarn.lock node_modules/a/node_modules/b
-//	yarn berry   unsupported (no SRI hash, PnP by default) → ErrBerryScripts
+//	npm   package-lock keys        node_modules/a/node_modules/b
+//	pnpm  lockfile + virtual store  node_modules/.pnpm/<flat>@<ver>[_peers]/node_modules/<name>
+//	yarn  deferred → ErrYarnScripts (classic: a node_modules walk can't prove
+//	      which lockfile entry a dir is; berry: no SRI hash to bind to)
 //
-// Paths are lockfile-derived or walked and still go through box.PkgDir before
+// Paths are lockfile-derived and still go through box.PkgDir before
 // anything runs. An entry with no integrity has nothing to bind an approval to;
 // the caller must treat it as never-approved (fail closed).
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -24,9 +23,10 @@ import (
 	"unicode"
 )
 
-// ErrBerryScripts: yarn Berry lifecycle-script approval is deferred — its
-// lockfile has no SRI hash to bind an approval to.
-var ErrBerryScripts = errors.New("boxed script approval does not support yarn Berry (v2+) yet: its lockfile records no integrity hash to bind an approval to")
+// ErrYarnScripts: yarn lifecycle-script approval is deferred. Classic: a dir
+// found by walking node_modules can't be proven to be the lockfile entry it
+// claims (a bundled copy can impersonate one); Berry: no SRI hash to bind to.
+var ErrYarnScripts = errors.New("boxed script approval does not support yarn yet (classic and Berry are deferred)")
 
 // ScriptEntries returns every installed package (with its on-disk Path and
 // binding Integrity) for the manager detectManager chose — never by probing
@@ -39,7 +39,7 @@ func ScriptEntries(dir, manager string) ([]Entry, error) {
 	case "pnpm":
 		return pnpmScriptEntries(dir)
 	case "yarn":
-		return yarnScriptEntries(dir)
+		return nil, ErrYarnScripts
 	}
 	return nil, fmt.Errorf("boxed script approval does not support %q", manager)
 }
@@ -86,69 +86,6 @@ func pnpmScriptEntries(dir string) ([]Entry, error) {
 	return out, nil
 }
 
-// yarnScriptEntries walks node_modules (yarn classic hoists like npm) and binds
-// each package found to its yarn.lock integrity. A package on disk that the
-// lockfile doesn't vouch for still gets an Entry — with no integrity, so it can
-// never inherit an approval.
-func yarnScriptEntries(dir string) ([]Entry, error) {
-	raw, err := os.ReadFile(filepath.Join(dir, "yarn.lock"))
-	if err != nil {
-		return nil, err
-	}
-	if isBerry(raw) {
-		return nil, ErrBerryScripts
-	}
-	pkgs, _, err := parseYarn(raw)
-	if err != nil {
-		return nil, err
-	}
-	integ := map[string]string{}
-	for _, p := range bindableIntegrity(pkgs) {
-		integ[p.Key()] = p.Integrity
-	}
-	var out []Entry
-	var walk func(rel string)
-	// visit adds the package at rel (identified by its own package.json) and
-	// descends into its nested node_modules.
-	visit := func(rel string) {
-		b, err := os.ReadFile(filepath.Join(dir, rel, "package.json"))
-		if err != nil {
-			return
-		}
-		var m struct{ Name, Version string }
-		if json.Unmarshal(b, &m) != nil || m.Name == "" || m.Version == "" {
-			return
-		}
-		out = append(out, Entry{Name: m.Name, Version: m.Version, Path: rel, Integrity: integ[m.Name+"@"+m.Version]})
-		walk(rel + "/node_modules")
-	}
-	walk = func(rel string) {
-		names, err := os.ReadDir(filepath.Join(dir, rel))
-		if err != nil {
-			return
-		}
-		for _, d := range names {
-			n := d.Name()
-			if !d.IsDir() || strings.HasPrefix(n, ".") { // .bin, .cache; symlinks aren't dirs here
-				continue
-			}
-			if !strings.HasPrefix(n, "@") {
-				visit(rel + "/" + n)
-				continue
-			}
-			scoped, _ := os.ReadDir(filepath.Join(dir, rel, n))
-			for _, sc := range scoped {
-				if sc.IsDir() {
-					visit(rel + "/" + n + "/" + sc.Name())
-				}
-			}
-		}
-	}
-	walk("node_modules")
-	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
-	return out, nil
-}
-
 // bindableIntegrity collapses pkgs to one per name@version; a pair recorded
 // with two different integrities gets none (fail closed: which bytes would an
 // approval be about?).
@@ -175,17 +112,6 @@ func bindableIntegrity(pkgs []Pkg) []Pkg {
 		out = append(out, *by[k])
 	}
 	return out
-}
-
-// isBerry reports whether a yarn.lock is the Berry (v2+) dialect, which opens
-// with a __metadata block.
-func isBerry(raw []byte) bool {
-	for _, ln := range lines(raw) {
-		if strings.HasPrefix(ln, "__metadata:") {
-			return true
-		}
-	}
-	return false
 }
 
 // ValidPath reports whether rel is a plain package path as a lockfile or the

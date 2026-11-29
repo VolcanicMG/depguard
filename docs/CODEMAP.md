@@ -96,8 +96,8 @@ Companion to [DESIGN.md](DESIGN.md) (the *why*) and [README.md](../README.md) (t
  │   ├── lockfile/altgraph.go    pnpm v6/v9 (v9 snapshots:) + yarn classic/berry graphs;
  │                               pnpm v5 → explicit unsupported error
  │   ├── lockfile/scriptentries.go ScriptEntries(dir, manager): script-approval dirs +
- │                               binding integrity — npm keys, pnpm .pnpm real dirs,
- │                               yarn classic node_modules walk; berry → ErrBerryScripts
+ │                               binding integrity — npm keys, pnpm .pnpm real dirs;
+ │                               yarn → ErrYarnScripts (deferred); ValidPath grammar
  │   ├── sbom/sbom.go            CycloneDX 1.5 / SPDX 2.3 SBOM renderer (`guard sbom`)
  │   ├── semver/semver.go        minimal version compare (dist-tag repointing)
  │   └── tty/                    "is a human attached?" (termios; /dev/null lies)

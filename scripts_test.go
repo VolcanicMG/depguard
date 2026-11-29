@@ -300,7 +300,7 @@ func TestHandleScriptsPnpmNoHashFailsClosed(t *testing.T) {
 	}
 }
 
-func TestHandleScriptsYarnBerryDeferred(t *testing.T) {
+func TestHandleScriptsYarnDeferred(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "yarn.lock"), []byte("__metadata:\n  version: 8\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -311,8 +311,8 @@ func TestHandleScriptsYarnBerryDeferred(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	if !strings.Contains(stderr, "does not support yarn Berry") {
-		t.Errorf("berry deferral not explained:\n%s", stderr)
+	if !strings.Contains(stderr, "does not support yarn yet") {
+		t.Errorf("yarn deferral not explained:\n%s", stderr)
 	}
 }
 

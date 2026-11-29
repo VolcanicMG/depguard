@@ -786,8 +786,8 @@ agents.
                                     so a benign package-lock.json could vouch for
                                     a poisoned pnpm-lock.yaml. As of v0.8.0 `guard install`
                                     PROXIES all three too (§11e); boxed script
-                                    approval covers npm, pnpm and yarn classic
-                                    (v1.4.0); yarn Berry is deferred.
+                                    approval covers npm and pnpm (v1.4.0); yarn
+                                    (classic + Berry) is deferred.
    → io_uring/seccomp               box runs under a seccomp profile blocking
                                     io_uring_* (else network I/O is invisible to
                                     strace) + the kernel keyring (keyctl/add_key/
@@ -1047,11 +1047,13 @@ Five capabilities added in one pass:
      pnpm, AND yarn through the same ephemeral cooldown proxy (registry override
      by flag for npm/pnpm, by env for yarn berry). Closes the loudest §11d gap.
      v1.4.0: boxed script approval for pnpm (real .pnpm/<name>@<ver> dirs,
-     respecting onlyBuiltDependencies — guard only narrows what pnpm would run)
-     and yarn classic (node_modules walk bound to yarn.lock). An entry with no
+     respecting onlyBuiltDependencies — guard only narrows what pnpm would run).
+     An entry with no
      integrity hash (any manager) never inherits an approval and a yes for it
-     is never saved; an unbound decision never overwrites a bound one. yarn Berry: deferred
-     (no SRI hash to bind to), and guard says so.
+     is never saved; an unbound decision never overwrites a bound one. yarn: deferred, and
+     guard says so — classic because a node_modules walk can't prove which
+     lockfile entry a dir is (a bundled copy can impersonate one and inherit its
+     approval), Berry because it has no SRI hash to bind to.
 ```
 
 **v0.8.1 — feedback polish:** cooldown violations show an ETA ("clears cooldown in ~3d"); `guard check` prints a one-line rollup verdict (deps count + gating categories); the slow per-package network checks (provenance, maintainer) show `N/M` progress on a TTY; `guard status` lists the license + provenance gates and whether each is enabled; `guard init` prints numbered next steps. Output-only — no new commands, flags, or policy keys.

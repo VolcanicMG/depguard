@@ -129,51 +129,18 @@ func TestScriptEntriesPnpmNoStore(t *testing.T) {
 	}
 }
 
-// yarn classic: node_modules walk (scoped + nested), bound to yarn.lock's
-// integrity; a dir the lockfile doesn't vouch for gets no hash; dot-dirs and
-// symlinks are not walked.
-func TestScriptEntriesYarnClassic(t *testing.T) {
-	dir := t.TempDir()
-	write(t, dir, "yarn.lock", `# yarn lockfile v1
-
-a@^1.0.0:
-  version "1.0.0"
-  resolved "https://registry.yarnpkg.com/a/-/a-1.0.0.tgz"
-  integrity sha512-A
-
-c@^3.0.0:
-  version "3.0.0"
-  integrity sha512-C
-`)
-	mk(t, dir, "node_modules/a", `{"name":"a","version":"1.0.0"}`)
-	mk(t, dir, "node_modules/a/node_modules/c", `{"name":"c","version":"3.0.0"}`)
-	mk(t, dir, "node_modules/@s/b", `{"name":"@s/b","version":"2.0.0"}`)
-	mk(t, dir, "node_modules/.bin", "")
-	mk(t, dir, "node_modules/nopkgjson", "")
-	outside := t.TempDir()
-	mk(t, outside, "x", `{"name":"x","version":"1.0.0"}`)
-	if err := os.Symlink(filepath.Join(outside, "x"), filepath.Join(dir, "node_modules", "x")); err != nil {
-		t.Fatal(err)
-	}
-	got, err := ScriptEntries(dir, "yarn")
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := map[string]string{
-		"node_modules/a":                "a@1.0.0 sha512-A",
-		"node_modules/a/node_modules/c": "c@3.0.0 sha512-C",
-		"node_modules/@s/b":             "@s/b@2.0.0 ",
-	}
-	if !reflect.DeepEqual(paths(got), want) {
-		t.Errorf("got %v\nwant %v", paths(got), want)
-	}
-}
-
-func TestScriptEntriesYarnBerryDeferred(t *testing.T) {
-	dir := t.TempDir()
-	write(t, dir, "yarn.lock", "__metadata:\n  version: 8\n\n\"a@npm:^1.0.0\":\n  version: 1.0.0\n  checksum: 10c0/abc\n")
-	if _, err := ScriptEntries(dir, "yarn"); !errors.Is(err, ErrBerryScripts) {
-		t.Errorf("berry: err = %v, want ErrBerryScripts", err)
+// yarn script approval is deferred for both dialects (Amendment 1).
+func TestScriptEntriesYarnDeferred(t *testing.T) {
+	for _, lock := range []string{
+		"# yarn lockfile v1\n\na@^1.0.0:\n  version \"1.0.0\"\n  integrity sha512-A\n",
+		"__metadata:\n  version: 8\n\n\"a@npm:^1.0.0\":\n  version: 1.0.0\n  checksum: 10c0/abc\n",
+	} {
+		dir := t.TempDir()
+		write(t, dir, "yarn.lock", lock)
+		mk(t, dir, "node_modules/a", `{"name":"a","version":"1.0.0"}`)
+		if _, err := ScriptEntries(dir, "yarn"); !errors.Is(err, ErrYarnScripts) {
+			t.Errorf("yarn: err = %v, want ErrYarnScripts", err)
+		}
 	}
 }
 

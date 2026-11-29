@@ -106,7 +106,7 @@ func cmdInstall(npmCmd string, npmArgs []string) error {
 
 	// Detect the package manager from the lockfile so pnpm/yarn installs route
 	// through the SAME ephemeral proxy as npm (§5): all three are
-	// cooldown-filtered, and all but yarn Berry get boxed script approval (§7–§8).
+	// cooldown-filtered; npm and pnpm also get boxed script approval (§7–§8).
 	// Two node lockfiles: the manager would install one while the gates vet
 	// another. Fail before anything resolves.
 	if err := lockfile.Ambiguous(dir); err != nil {
@@ -164,9 +164,9 @@ func cmdInstall(npmCmd string, npmArgs []string) error {
 		return err
 	}
 
-	// 5. Script-bearing packages: detect → approve → box (§7, §8). npm, pnpm and
-	// yarn classic enumerate their real package dirs (lockfile.ScriptEntries);
-	// yarn Berry is deferred and says so. The lockfile re-check above already
+	// 5. Script-bearing packages: detect → approve → box (§7, §8). npm and pnpm
+	// enumerate their real package dirs (lockfile.ScriptEntries); yarn is
+	// deferred and says so. The lockfile re-check above already
 	// ran over all three managers.
 	if cfg.IgnoreScripts {
 		if err := handleScripts(dir, mgr, cfg, appr); err != nil {
