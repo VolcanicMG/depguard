@@ -2,6 +2,7 @@ package sigstore
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -61,50 +62,82 @@ type Outcome struct {
 }
 
 // ErrMismatch wraps every proven failure: a signature, proof or binding that
-// was checked and is wrong. Anything else VerifyTlog reports is "couldn't
-// check" (Logged=false), never an accusation.
+// was checked and is wrong → INVALID.
 var ErrMismatch = errors.New("transparency log mismatch")
+
+// ErrMalformed wraps a field we couldn't decode (bad base64, non-canonical
+// integer, body not JSON): the check couldn't complete → DEGRADED, not an
+// accusation.
+var ErrMalformed = errors.New("transparency log entry malformed")
 
 func mismatch(format string, a ...any) error {
 	return fmt.Errorf("%w: %s", ErrMismatch, fmt.Sprintf(format, a...))
 }
 
-// VerifyTlog checks a bundle's tlog entries against the trust root, offline:
+func malformed(format string, a ...any) error {
+	return fmt.Errorf("%w: %s", ErrMalformed, fmt.Sprintf(format, a...))
+}
+
+// VerifyTlog checks a bundle's tlog entries against the trust root, offline.
+// Each entry whose logId is a pinned Rekor key (sha256 of it) is judged on its
+// own — nothing combines across entries:
 //
-//  1. pick the first entry whose logId is a pinned Rekor key (sha256 of it)
-//  2. the entry body (its own kind/apiVersion, not the bundle's label) must
-//     bind to this (payload hash, signature, cert) — no replay
-//  3. the SET (inclusionPromise) must be the log's signature over the canonical
+//  1. its body (own kind/apiVersion, not the bundle's label) must bind to this
+//     (payload hash, signature, cert) — no replay
+//  2. its SET (inclusionPromise) must be the log's signature over the canonical
 //     {body, integratedTime, logID, logIndex}; it authenticates integratedTime
-//  4. the RFC 6962 inclusion proof must rebuild the root hash, and the
+//  3. its RFC 6962 inclusion proof must rebuild the root hash, and the
 //     checkpoint (a signed note) must be signed by the log over that root
 //
+// Verdict across entries: any pinned entry PROVING a mismatch → err wrapping
+// ErrMismatch (a bundle carrying a forged entry is tampered). Else the first
+// entry that fully verifies → Logged. Else any entry we couldn't decode → err
+// wrapping ErrMalformed. Else Logged=false (UNLOGGED); Note says why.
 // requireProof is set for bundle versions that always carry a proof (v0.2+).
-// err (wrapping ErrMismatch) = proven tampering → INVALID. err == nil with
-// Logged=false = no usable evidence (no entry, unknown log, unknown body kind,
-// no SET, or a required proof missing) → UNLOGGED; Note says why.
 func (tr *TrustedRoot) VerifyTlog(entries []TlogEntry, a Artifact, requireProof bool) (Outcome, error) {
 	if len(entries) == 0 {
 		return Outcome{Note: "no transparency-log entry in bundle"}, nil
 	}
-	var e *TlogEntry
-	var log *Log
+	var good, first *Outcome
+	var bad error
 	for i := range entries {
 		id, err := base64.StdEncoding.DecodeString(entries[i].LogID.KeyID)
 		if err != nil {
-			return Outcome{}, mismatch("tlog logId not base64")
+			bad = malformed("tlog logId not base64")
+			continue
 		}
-		if l := tr.tlog(id); l != nil {
-			e, log = &entries[i], l
-			break
+		log := tr.tlog(id)
+		if log == nil {
+			continue
+		}
+		out, err := verifyEntry(entries[i], log, a, requireProof)
+		switch {
+		case errors.Is(err, ErrMismatch):
+			return Outcome{}, err
+		case err != nil:
+			bad = err
+		case out.Logged && good == nil:
+			good = &out
+		case first == nil:
+			first = &out
 		}
 	}
-	if e == nil {
-		return Outcome{Note: "tlog entry from a log not in the embedded trust root"}, nil
+	switch {
+	case good != nil:
+		return *good, nil
+	case bad != nil:
+		return Outcome{}, bad
+	case first != nil:
+		return *first, nil
 	}
+	return Outcome{Note: "tlog entry from a log not in the embedded trust root"}, nil
+}
+
+// verifyEntry judges one tlog entry from a pinned log.
+func verifyEntry(e TlogEntry, log *Log, a Artifact, requireProof bool) (Outcome, error) {
 	body, err := base64.StdEncoding.DecodeString(e.CanonicalizedBody)
 	if err != nil {
-		return Outcome{}, mismatch("tlog body not base64")
+		return Outcome{}, malformed("tlog body not base64")
 	}
 	known, err := bindBody(body, a)
 	if err != nil {
@@ -117,7 +150,7 @@ func (tr *TrustedRoot) VerifyTlog(entries []TlogEntry, a Artifact, requireProof 
 	var out Outcome
 	hasSET := e.InclusionPromise != nil && e.InclusionPromise.SignedEntryTimestamp != ""
 	if hasSET {
-		t, err := verifySET(*e, log)
+		t, err := verifySET(e, log)
 		if err != nil {
 			return Outcome{}, err
 		}
@@ -126,8 +159,9 @@ func (tr *TrustedRoot) VerifyTlog(entries []TlogEntry, a Artifact, requireProof 
 		}
 		out.Time = t
 	}
+	proven := false
 	if e.InclusionProof != nil {
-		if err := verifyInclusion(*e, body, log); err != nil {
+		if proven, err = verifyInclusion(e, body, log); err != nil {
 			return Outcome{}, err
 		}
 	}
@@ -135,6 +169,8 @@ func (tr *TrustedRoot) VerifyTlog(entries []TlogEntry, a Artifact, requireProof 
 	switch {
 	case !hasSET:
 		out.Note = "no SET, integrated time unauthenticated" + idx
+	case e.InclusionProof != nil && !proven:
+		out.Note = "checkpoint carries no signature from a pinned log key" + idx
 	case e.InclusionProof == nil && requireProof:
 		out.Note = "bundle version carries an inclusion proof, but this one has none" + idx
 	case e.InclusionProof == nil:
@@ -150,11 +186,11 @@ func verifySET(e TlogEntry, log *Log) (time.Time, error) {
 	it, err1 := parseUint(e.IntegratedTime)
 	idx, err2 := parseUint(e.LogIndex)
 	if err1 != nil || err2 != nil {
-		return time.Time{}, mismatch("tlog integratedTime/logIndex not integers")
+		return time.Time{}, malformed("tlog integratedTime/logIndex not canonical integers")
 	}
 	sig, err := base64.StdEncoding.DecodeString(e.InclusionPromise.SignedEntryTimestamp)
 	if err != nil {
-		return time.Time{}, mismatch("SET not base64")
+		return time.Time{}, malformed("SET not base64")
 	}
 	// Canonical (RFC 8785) JSON: keys sorted, which this field order already is.
 	msg, _ := json.Marshal(struct {
@@ -179,41 +215,43 @@ func parseUint(s string) (uint64, error) {
 }
 
 // verifyInclusion checks the RFC 6962 audit path and the signed checkpoint.
-func verifyInclusion(e TlogEntry, body []byte, log *Log) error {
+// proven=false (no error) means the checkpoint carries no signature line with a
+// hint for the pinned key — nothing to check it against, so not an accusation.
+func verifyInclusion(e TlogEntry, body []byte, log *Log) (proven bool, err error) {
 	p := e.InclusionProof
 	idx, err1 := parseUint(p.LogIndex)
 	size, err2 := parseUint(p.TreeSize)
 	root, err3 := base64.StdEncoding.DecodeString(p.RootHash)
 	if err1 != nil || err2 != nil || err3 != nil {
-		return mismatch("inclusion proof fields malformed")
+		return false, malformed("inclusion proof fields malformed")
 	}
 	path := make([][]byte, len(p.Hashes))
 	for i, h := range p.Hashes {
 		b, err := base64.StdEncoding.DecodeString(h)
 		if err != nil {
-			return mismatch("inclusion proof hash not base64")
+			return false, malformed("inclusion proof hash not base64")
 		}
 		path[i] = b
 	}
 	leaf := sha256.Sum256(append([]byte{0}, body...))
 	got, err := rootFromInclusion(idx, size, leaf[:], path)
 	if err != nil {
-		return mismatch("inclusion proof: %v", err)
+		return false, mismatch("inclusion proof: %v", err)
 	}
 	if !bytes.Equal(got, root) {
-		return mismatch("inclusion proof does not rebuild the root hash")
+		return false, mismatch("inclusion proof does not rebuild the root hash")
 	}
 	if p.Checkpoint.Envelope == "" {
-		return mismatch("inclusion proof carries no checkpoint")
+		return false, nil
 	}
-	cpSize, cpRoot, err := verifyCheckpoint(p.Checkpoint.Envelope, log)
-	if err != nil {
-		return err
+	cpSize, cpRoot, signed, err := verifyCheckpoint(p.Checkpoint.Envelope, log)
+	if err != nil || !signed {
+		return false, err
 	}
 	if cpSize != size || !bytes.Equal(cpRoot, root) {
-		return mismatch("checkpoint does not commit to the proof's tree")
+		return false, mismatch("checkpoint does not commit to the proof's tree")
 	}
-	return nil
+	return true, nil
 }
 
 // rootFromInclusion is RFC 9162 §2.1.3.2: rebuild the tree root from a leaf hash.
@@ -255,43 +293,65 @@ func hashChildren(l, r []byte) []byte {
 
 // verifyCheckpoint checks a signed note ("origin\nsize\nroot\n[extra]\n\n— name sig\n")
 // and returns its tree size and root hash. Each signature is a 4-byte key hint
-// followed by the signature; any one verifying against the log key suffices.
-func verifyCheckpoint(note string, log *Log) (uint64, []byte, error) {
+// then the signature. Only lines whose hint names the pinned key count:
+// recognised hint + bad signature = mismatch; no recognised hint = signed=false
+// (unknown signers are ignored, never accused).
+func verifyCheckpoint(note string, log *Log) (size uint64, root []byte, signed bool, err error) {
 	text, sigs, ok := strings.Cut(note, "\n\n")
 	if !ok {
-		return 0, nil, mismatch("checkpoint is not a signed note")
+		return 0, nil, false, malformed("checkpoint is not a signed note")
 	}
 	text += "\n"
 	lines := strings.Split(text, "\n")
 	if len(lines) < 4 {
-		return 0, nil, mismatch("checkpoint body too short")
+		return 0, nil, false, malformed("checkpoint body too short")
 	}
-	// Origin is "<log host> - <tree id>"; it must name the pinned log.
-	host, _, _ := strings.Cut(lines[0], " ")
-	if u, err := url.Parse(log.BaseURL); err != nil || u.Host == "" || host != u.Host {
-		return 0, nil, mismatch("checkpoint origin %q is not the log %q", lines[0], log.BaseURL)
-	}
-	size, err := parseUint(lines[1])
+	size, err = parseUint(lines[1])
 	root, err2 := base64.StdEncoding.DecodeString(lines[2])
 	if err != nil || err2 != nil {
-		return 0, nil, mismatch("checkpoint size/root malformed")
+		return 0, nil, false, malformed("checkpoint size/root malformed")
 	}
+	u, err := url.Parse(log.BaseURL)
+	if err != nil || u.Host == "" {
+		return 0, nil, false, nil // no log name to check the note against
+	}
+	hint := noteKeyHint(u.Host, log)
+	recognised := false
 	for _, line := range strings.Split(sigs, "\n") {
-		rest, ok := strings.CutPrefix(line, "— ")
+		rest, ok := strings.CutPrefix(line, "\u2014 ")
 		if !ok {
 			continue
 		}
-		_, b64, ok := strings.Cut(rest, " ")
+		name, b64, ok := strings.Cut(rest, " ")
 		raw, err := base64.StdEncoding.DecodeString(b64)
-		// Key hint = logID[:4]; signatures from other keys are ignored.
-		if !ok || err != nil || len(raw) <= 4 || !bytes.Equal(raw[:4], log.ID[:4]) {
+		if !ok || err != nil || len(raw) <= 4 || name != u.Host || !bytes.Equal(raw[:4], hint) {
 			continue
 		}
+		recognised = true
 		if VerifySig(log.Key, []byte(text), raw[4:]) {
-			return size, root, nil
+			// Origin is "<log host>[ - <tree id>]"; a genuine signature over
+			// another log's origin is still the wrong checkpoint.
+			if host, _, _ := strings.Cut(lines[0], " "); host != u.Host {
+				return 0, nil, false, mismatch("checkpoint origin %q is not the log %q", lines[0], log.BaseURL)
+			}
+			return size, root, true, nil
 		}
 	}
-	return 0, nil, mismatch("checkpoint not signed by the Rekor key")
+	if recognised {
+		return 0, nil, false, mismatch("checkpoint not signed by the Rekor key")
+	}
+	return 0, nil, false, nil
+}
+
+// noteKeyHint is the signed-note key ID for the log: Ed25519 keys use the
+// c2sp.org/signed-note form sha256(name || "\n" || 0x01 || key)[:4]; Rekor v1's
+// ECDSA key uses logID[:4].
+func noteKeyHint(name string, log *Log) []byte {
+	if k, ok := log.Key.(ed25519.PublicKey); ok {
+		h := sha256.Sum256(append(append([]byte(name+"\n"), 0x01), k...))
+		return h[:4]
+	}
+	return log.ID[:4]
 }
 
 type hashValue struct {
@@ -335,7 +395,7 @@ func bindBody(body []byte, a Artifact) (known bool, err error) {
 		APIVersion string `json:"apiVersion"`
 	}
 	if json.Unmarshal(body, &head) != nil {
-		return true, mismatch("tlog body is not JSON")
+		return true, malformed("tlog body is not JSON")
 	}
 	var ph hashValue
 	var sigB64, certB64 string
@@ -343,19 +403,19 @@ func bindBody(body []byte, a Artifact) (known bool, err error) {
 	case "dsse/0.0.1":
 		var b dsseBody
 		if json.Unmarshal(body, &b) != nil || len(b.Spec.Signatures) == 0 {
-			return true, mismatch("dsse tlog body malformed")
+			return true, malformed("dsse tlog body has no signatures")
 		}
 		ph, sigB64, certB64 = b.Spec.PayloadHash, b.Spec.Signatures[0].Signature, b.Spec.Signatures[0].Verifier
 	case "intoto/0.0.2":
 		var b intotoBody
 		c := &b.Spec.Content
 		if json.Unmarshal(body, &b) != nil || len(c.Envelope.Signatures) == 0 {
-			return true, mismatch("intoto tlog body malformed")
+			return true, malformed("intoto tlog body has no signatures")
 		}
 		// intoto 0.0.2 double-encodes the signature: base64 of the base64 string.
 		inner, err := base64.StdEncoding.DecodeString(c.Envelope.Signatures[0].Sig)
 		if err != nil {
-			return true, mismatch("intoto tlog signature not base64")
+			return true, malformed("intoto tlog signature not base64")
 		}
 		ph, sigB64, certB64 = c.PayloadHash, string(inner), c.Envelope.Signatures[0].PublicKey
 	default:
@@ -369,12 +429,18 @@ func bindBody(body []byte, a Artifact) (known bool, err error) {
 		return true, mismatch("tlog entry is for a different payload (replayed entry?)")
 	}
 	sig, err := base64.StdEncoding.DecodeString(sigB64)
-	if err != nil || !bytes.Equal(sig, a.Sig) {
+	if err != nil {
+		return true, malformed("tlog body signature not base64")
+	}
+	if !bytes.Equal(sig, a.Sig) {
 		return true, mismatch("tlog entry records a different signature")
 	}
 	pemBytes, err := base64.StdEncoding.DecodeString(certB64)
 	blk, _ := pem.Decode(pemBytes)
-	if err != nil || blk == nil || !bytes.Equal(blk.Bytes, a.CertDER) {
+	if err != nil || blk == nil {
+		return true, malformed("tlog body certificate not a base64 PEM")
+	}
+	if !bytes.Equal(blk.Bytes, a.CertDER) {
 		return true, mismatch("tlog entry records a different signing certificate")
 	}
 	return true, nil

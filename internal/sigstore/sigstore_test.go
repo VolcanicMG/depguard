@@ -2,7 +2,12 @@ package sigstore
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
+	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -140,5 +145,66 @@ func TestBindBodyOtherHashAlgo(t *testing.T) {
 	body := `{"kind":"dsse","apiVersion":"0.0.1","spec":{"payloadHash":{"algorithm":"sha384","value":"ab"},"signatures":[{"signature":"","verifier":""}]}}`
 	if known, err := bindBody([]byte(body), Artifact{}); known || err != nil {
 		t.Errorf("sha384 payload hash: known=%v err=%v, want false/nil", known, err)
+	}
+}
+
+// edNote signs a signed-note checkpoint with an Ed25519 key under the given
+// line name and key hint.
+func edNote(origin string, size int, root []byte, name string, hint []byte, key ed25519.PrivateKey) string {
+	text := origin + "\n" + strconv.Itoa(size) + "\n" + base64.StdEncoding.EncodeToString(root) + "\n"
+	sig := ed25519.Sign(key, []byte(text))
+	return text + "\n— " + name + " " + base64.StdEncoding.EncodeToString(append(append([]byte{}, hint...), sig...)) + "\n"
+}
+
+// Review #4: Ed25519 (Rekor v2) checkpoints use the signed-note key hint
+// sha256(name || "\n" || 0x01 || key)[:4]. Recognised hint + good sig = signed;
+// recognised hint + bad sig = mismatch; no recognised hint = not signed, never
+// an accusation; a genuine signature over another log's origin = mismatch.
+func TestCheckpointEd25519Hints(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	_, otherPriv, _ := ed25519.GenerateKey(rand.Reader)
+	log := &Log{BaseURL: "https://log.example", Key: pub}
+	const name = "log.example"
+	hint := noteKeyHint(name, log)
+	want := sha256.Sum256(append(append([]byte(name+"\n"), 0x01), pub...))
+	if !bytes.Equal(hint, want[:4]) {
+		t.Fatalf("ed25519 hint = %x, want %x", hint, want[:4])
+	}
+	root := bytes.Repeat([]byte{7}, 32)
+
+	if size, r, signed, err := verifyCheckpoint(edNote(name, 9, root, name, hint, priv), log); !signed || err != nil || size != 9 || !bytes.Equal(r, root) {
+		t.Errorf("genuine: signed=%v err=%v size=%d", signed, err, size)
+	}
+	if _, _, _, err := verifyCheckpoint(edNote(name, 9, root, name, hint, otherPriv), log); !errors.Is(err, ErrMismatch) {
+		t.Errorf("recognised hint, bad sig: err=%v, want mismatch", err)
+	}
+	if _, _, signed, err := verifyCheckpoint(edNote(name, 9, root, name, []byte{1, 2, 3, 4}, otherPriv), log); signed || err != nil {
+		t.Errorf("unrecognised hint: signed=%v err=%v, want false/nil", signed, err)
+	}
+	if _, _, signed, err := verifyCheckpoint(edNote(name, 9, root, "witness.example", hint, otherPriv), log); signed || err != nil {
+		t.Errorf("another signer's line: signed=%v err=%v, want false/nil", signed, err)
+	}
+	if _, _, _, err := verifyCheckpoint(edNote("evil.example", 9, root, name, hint, priv), log); !errors.Is(err, ErrMismatch) || !strings.Contains(err.Error(), "origin") {
+		t.Errorf("signed checkpoint for another origin: err=%v, want origin mismatch", err)
+	}
+}
+
+// A Rekor v2-shaped checkpoint against the REAL pinned v2 (Ed25519) log, signed
+// by keys we don't hold (witnesses, or anyone), is never an accusation.
+func TestRekorV2CheckpointNeverInvalid(t *testing.T) {
+	tr, _ := Embedded()
+	var v2 *Log
+	for i := range tr.Tlogs {
+		if _, ok := tr.Tlogs[i].Key.(ed25519.PublicKey); ok {
+			v2 = &tr.Tlogs[i]
+		}
+	}
+	if v2 == nil {
+		t.Skip("embedded root has no Ed25519 log")
+	}
+	_, someone, _ := ed25519.GenerateKey(rand.Reader)
+	note := edNote("log2025-1.rekor.sigstore.dev", 5, bytes.Repeat([]byte{1}, 32), "witness.example", []byte{9, 9, 9, 9}, someone)
+	if _, _, signed, err := verifyCheckpoint(note, v2); signed || err != nil {
+		t.Errorf("v2-shaped checkpoint: signed=%v err=%v, want unsigned and no error", signed, err)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -243,37 +244,143 @@ func TestCheckpointAndProofStrictness(t *testing.T) {
 	cases := []struct {
 		name   string
 		mutate func(e map[string]any)
-		want   string
+		status Status
+		want   string // in Reason (invalid/degraded) or Note (unlogged)
 	}{
-		{"checkpoint signed by another key", func(e map[string]any) {
+		{"checkpoint signed by another key under the pinned hint", func(e map[string]any) {
 			cp := checkpoint(e)
 			cp["envelope"] = resign(cp["envelope"].(string), other)
-		}, "checkpoint not signed"},
-		{"pinned key's signature under a wrong key hint", func(e map[string]any) {
+		}, StatusInvalid, "checkpoint not signed"},
+		{"checkpoint origin rewritten (signature no longer verifies)", func(e map[string]any) {
+			cp := checkpoint(e)
+			cp["envelope"] = strings.Replace(cp["envelope"].(string), "rekor.sigstore.dev - ", "rekor.evil.example - ", 1)
+		}, StatusInvalid, "checkpoint not signed"},
+		{"audit path with an extra hash", func(e map[string]any) {
+			p := e["inclusionProof"].(map[string]any)
+			h := p["hashes"].([]any)
+			p["hashes"] = append(h, h[0])
+		}, StatusInvalid, "inclusion proof"},
+		// No signature line with a hint for the pinned key: nothing to check
+		// the checkpoint against — UNLOGGED, not an accusation.
+		{"only an unrecognised key hint", func(e map[string]any) {
 			cp := checkpoint(e)
 			env := cp["envelope"].(string)
 			i := strings.LastIndex(env, " ")
 			raw, _ := base64.StdEncoding.DecodeString(strings.TrimSpace(env[i+1:]))
 			copy(raw[:4], []byte{0, 0, 0, 0})
 			cp["envelope"] = env[:i+1] + base64.StdEncoding.EncodeToString(raw) + "\n"
-		}, "checkpoint not signed"},
-		{"checkpoint origin names another log", func(e map[string]any) {
-			cp := checkpoint(e)
-			cp["envelope"] = strings.Replace(cp["envelope"].(string), "rekor.sigstore.dev - ", "rekor.evil.example - ", 1)
-		}, "checkpoint origin"},
-		{"audit path with an extra hash", func(e map[string]any) {
-			p := e["inclusionProof"].(map[string]any)
-			h := p["hashes"].([]any)
-			p["hashes"] = append(h, h[0])
-		}, "inclusion proof"},
-		{"logIndex with a leading zero (R3)", func(e map[string]any) { e["logIndex"] = "0" + e["logIndex"].(string) }, "not integers"},
+		}, StatusUnlogged, "no signature from a pinned log key"},
+		{"no checkpoint", func(e map[string]any) { delete(checkpoint(e), "envelope") }, StatusUnlogged, "no signature from a pinned log key"},
+		// Parse failures couldn't complete the check → DEGRADED (lead decision).
+		{"logIndex with a leading zero (R3)", func(e map[string]any) { e["logIndex"] = "0" + e["logIndex"].(string) }, StatusDegraded, "not canonical integers"},
+		{"SET not base64", func(e map[string]any) { e["inclusionPromise"].(map[string]any)["signedEntryTimestamp"] = "!!" }, StatusDegraded, "SET not base64"},
+		{"body not base64", func(e map[string]any) { e["canonicalizedBody"] = "!!" }, StatusDegraded, "body not base64"},
+		{"body not JSON", func(e map[string]any) { e["canonicalizedBody"] = base64.StdEncoding.EncodeToString([]byte("{")) }, StatusDegraded, "not JSON"},
+		{"proof hash not base64", func(e map[string]any) {
+			h := e["inclusionProof"].(map[string]any)["hashes"].([]any)
+			h[0] = "!!"
+		}, StatusDegraded, "hash not base64"},
+		{"logId not base64", func(e map[string]any) { e["logId"] = map[string]any{"keyId": "!!"} }, StatusDegraded, "logId not base64"},
 	}
 	for _, c := range cases {
 		doc := loadFixture(t, f.file)
 		c.mutate(slsaTlog(doc))
 		r := serve(t, doc, f.name, f.version, f.integrity)
+		text := r.Reason
+		if c.status == StatusUnlogged {
+			text = r.Note
+		}
+		if r.Status != c.status || !strings.Contains(text, c.want) {
+			t.Errorf("%s: status %q reason %q note %q, want %q mentioning %q", c.name, r.Status, r.Reason, r.Note, c.status, c.want)
+		}
+	}
+}
+
+// mutateBody rewrites the JSON inside an entry's canonicalizedBody.
+func mutateBody(t *testing.T, e map[string]any, fn func(body map[string]any)) {
+	t.Helper()
+	raw, _ := base64.StdEncoding.DecodeString(e["canonicalizedBody"].(string))
+	var body map[string]any
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatal(err)
+	}
+	fn(body)
+	out, _ := json.Marshal(body)
+	e["canonicalizedBody"] = base64.StdEncoding.EncodeToString(out)
+}
+
+// otherCertPEM is a real Sigstore cert that is NOT any fixture's leaf (the
+// v0.1 bundle's intermediate), as the base64 PEM tlog bodies carry.
+func otherCertPEM(t *testing.T) string {
+	vm := slsaVM(loadFixture(t, fixtures[0].file))
+	der, _ := base64.StdEncoding.DecodeString(vm["x509CertificateChain"].(map[string]any)["certificates"].([]any)[1].(map[string]any)["rawBytes"].(string))
+	return base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+}
+
+// Review #1: every binding branch of both body kinds, on real bodies → INVALID.
+func TestBodyBindingBranches(t *testing.T) {
+	v02, v03 := fixtures[1], fixtures[2]
+	otherSig := base64.StdEncoding.EncodeToString(make([]byte, 70))
+	intoto := func(body map[string]any) map[string]any {
+		env := body["spec"].(map[string]any)["content"].(map[string]any)["envelope"].(map[string]any)
+		return env["signatures"].([]any)[0].(map[string]any)
+	}
+	dsse := func(body map[string]any) map[string]any {
+		return body["spec"].(map[string]any)["signatures"].([]any)[0].(map[string]any)
+	}
+	cases := []struct {
+		name string
+		f    struct{ file, name, version, integrity, note string }
+		fn   func(body map[string]any)
+		want string
+	}{
+		{"intoto: different signature", v02, func(b map[string]any) {
+			intoto(b)["sig"] = base64.StdEncoding.EncodeToString([]byte(otherSig)) // double-encoded
+		}, "different signature"},
+		{"intoto: different PEM cert", v02, func(b map[string]any) { intoto(b)["publicKey"] = otherCertPEM(t) }, "different signing certificate"},
+		{"intoto: different payload hash", v02, func(b map[string]any) {
+			b["spec"].(map[string]any)["content"].(map[string]any)["payloadHash"].(map[string]any)["value"] = strings.Repeat("0", 64)
+		}, "different payload"},
+		{"dsse: different signature", v03, func(b map[string]any) { dsse(b)["signature"] = otherSig }, "different signature"},
+		{"dsse: different verifier cert", v03, func(b map[string]any) { dsse(b)["verifier"] = otherCertPEM(t) }, "different signing certificate"},
+	}
+	for _, c := range cases {
+		doc := loadFixture(t, c.f.file)
+		mutateBody(t, slsaTlog(doc), c.fn)
+		r := serve(t, doc, c.f.name, c.f.version, c.f.integrity)
 		if r.Status != StatusInvalid || !strings.Contains(r.Reason, c.want) {
 			t.Errorf("%s: status %q reason %q, want invalid mentioning %q", c.name, r.Status, r.Reason, c.want)
+		}
+	}
+}
+
+// Review #2: each pinned entry is judged alone; a proven mismatch anywhere
+// wins, else the first fully-verified entry, else UNLOGGED.
+func TestMultipleTlogEntries(t *testing.T) {
+	v02, v03 := fixtures[1], fixtures[2]
+	good := func() map[string]any { return slsaTlog(loadFixture(t, v03.file)) }
+	unpinned := good()
+	unpinned["logId"] = map[string]any{"keyId": base64.StdEncoding.EncodeToString(make([]byte, 32))}
+	unknownKind := good()
+	unknownKind["canonicalizedBody"] = base64.StdEncoding.EncodeToString([]byte(`{"apiVersion":"0.0.1","kind":"hashedrekord","spec":{}}`))
+	spliced := slsaTlog(loadFixture(t, v02.file)) // genuine, but sigstore@3.0.0's
+
+	cases := []struct {
+		name    string
+		entries []any
+		want    Status
+	}{
+		{"unpinned entry before a pinned good one", []any{unpinned, good()}, StatusVerified},
+		{"unknown-kind entry before a good one", []any{unknownKind, good()}, StatusVerified},
+		{"spliced entry at 0, good one at 1", []any{spliced, good()}, StatusInvalid},
+		{"good one at 0, spliced entry at 1", []any{good(), spliced}, StatusInvalid},
+		{"only unpinned + unknown-kind", []any{unpinned, unknownKind}, StatusUnlogged},
+	}
+	for _, c := range cases {
+		doc := loadFixture(t, v03.file)
+		slsaVM(doc)["tlogEntries"] = c.entries
+		if r := serve(t, doc, v03.name, v03.version, v03.integrity); r.Status != c.want {
+			t.Errorf("%s: status %q (%s%s), want %q", c.name, r.Status, r.Reason, r.Note, c.want)
 		}
 	}
 }

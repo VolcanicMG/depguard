@@ -47,6 +47,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -244,6 +245,9 @@ func verifyOne(client *http.Client, reg string, p Pkg) Result {
 	}
 	version, known := bundleVersion(b.MediaType)
 	tl, err := trust.VerifyTlog(b.VerificationMaterial.TlogEntries, sigstore.Artifact{Payload: payload, Sig: sig, CertDER: leaf.Raw}, version >= 2)
+	if errors.Is(err, sigstore.ErrMalformed) {
+		return degraded(r, err.Error()) // couldn't decode it: not a proven mismatch
+	}
 	if err != nil {
 		return invalid(r, err.Error())
 	}
