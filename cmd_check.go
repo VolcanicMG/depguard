@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -43,6 +44,11 @@ func cmdCheck(args []string) error {
 	// human prose. Same gather the MCP server uses, so the two never drift.
 	if jsonOut {
 		res, err := gatherCheck(dir, cfg, all)
+		if errors.Is(err, lockfile.ErrAmbiguous) {
+			// A machine reader still gets a verdict, not just a stderr line.
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return err
+		}
 		if err != nil {
 			return err
 		}

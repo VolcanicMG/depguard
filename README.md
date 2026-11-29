@@ -303,7 +303,8 @@ guard check [--all] [--json] [--confirm] [--quiet] [--hook=pre-commit|pre-push]
                                      # advisories + cooldown + integrity + secrets (hooks run this)
                                      #   reads npm-shrinkwrap.json / package-lock.json / pnpm-lock.yaml /
                                      #   yarn.lock, or a pip requirements.txt; two node lockfiles = error
-                                     #   ("ambiguous lockfiles"), here and in install/ci
+                                     #   ("ambiguous lockfiles"), here and in install/ci;
+                                     #   --json then prints {"ok":false,"error":"…"}
                                      #   --hook= tells guard which git phase called it; at pre-push it
                                      #   reads git's ref lines on stdin and checks the OUTGOING commits
 guard scan <dir> [--json]            # static-scan one package dir (scripts, caps, injection)

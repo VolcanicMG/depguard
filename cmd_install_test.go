@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -213,5 +214,26 @@ func TestBuildInstallYarnClassicVsBerry(t *testing.T) {
 	}
 	if got := installManager(berry, "pnpm"); got != "pnpm" {
 		t.Errorf("installManager touched a non-yarn manager: %q", got)
+	}
+}
+
+// L-5: `guard check --json` on ambiguous lockfiles still emits a verdict on
+// stdout ({"ok":false,"error":…}) and fails.
+func TestCheckJSONAmbiguous(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "package-lock.json"), []byte(`{"lockfileVersion":3,"packages":{}}`), 0o644)
+	os.WriteFile(filepath.Join(dir, "yarn.lock"), []byte("a@^1:\n  version \"1.0.0\"\n"), 0o644)
+	t.Chdir(dir)
+	var err error
+	out, _ := captureStd(t, func() { err = cmdCheck([]string{"--json"}) })
+	if err == nil {
+		t.Error("check --json passed on ambiguous lockfiles")
+	}
+	var got struct {
+		OK    *bool  `json:"ok"`
+		Error string `json:"error"`
+	}
+	if jerr := json.Unmarshal([]byte(out), &got); jerr != nil || got.OK == nil || *got.OK || !strings.Contains(got.Error, "ambiguous lockfiles: package-lock.json, yarn.lock") {
+		t.Errorf("stdout = %q (%v)", out, jerr)
 	}
 }
