@@ -1029,18 +1029,36 @@ Five capabilities added in one pass:
        bundle v0.2+ with SET + proof + checkpoint     → VERIFIED
        no tlog entry / v0.2+ without its proof /
          unknown bundle mediaType / log not pinned /
-         body kind or hash we don't parse / no SET    → UNLOGGED + note
+         body kind or hash we don't parse / no SET /
+         checkpoint with no signature line carrying
+         the pinned key's hint                        → UNLOGGED + note
+       a field we can't decode (bad base64, non-
+         canonical integer, body not JSON)            → DEGRADED (couldn't complete)
        no SCT / SCT from an unpinned CT log           → VERIFIED + note
+     Several tlog entries: each pinned entry is judged alone, nothing
+     combines across entries. Any entry proving a mismatch → INVALID (a
+     bundle carrying a forged entry is tampered); else the first entry that
+     fully verifies → VERIFIED; else DEGRADED / UNLOGGED as above.
+     Checkpoint signature lines count only when they name the pinned log and
+     carry its key hint (Rekor v1 ECDSA: logID[:4]; Ed25519 / Rekor v2:
+     sha256(name || "\n" || 0x01 || key)[:4]); other signers are ignored.
      UNLOGGED = signature, chain and bindings fine, but no transparency-log
      evidence. Informational: never gates, never counts as DEGRADED (so
      on-check-error: fail repos stay green), never shown as VERIFIED — so
      stripping the log from a bundle can't fake a green.
-     LIMITS (documented, like §6 provenance candor): no TUF —
-     the trust root rotates by hand (SETUP "Rotating the Sigstore trust
-     root"). Inclusion is checked against the bundle's own checkpoint; there
-     is no consistency proof or witness and nothing contacts Rekor, so a
-     split-view log isn't caught offline. A high bar, not the full Sigstore
-     guarantee.
+     LIMITS (documented, like §6 provenance candor):
+       - no TUF: the trust root rotates by hand (SETUP "Rotating the
+         Sigstore trust root").
+       - whether a proof is REQUIRED comes from the bundle's mediaType,
+         which nothing signs: a v0.2/v0.3 bundle relabelled v0.1 with its
+         proof removed verifies on the SET alone. Accepted: the SET is
+         Rekor's own signature over this exact entry.
+       - Rekor v2 / TSA-timestamped bundles carry no SET, so they report
+         UNLOGGED until RFC 3161 timestamp support lands.
+       - inclusion is checked against the bundle's own checkpoint; there is
+         no consistency proof or witness and nothing contacts Rekor, so a
+         split-view log isn't caught offline.
+     A high bar, not the full Sigstore guarantee.
 
  SBOM (internal/sbom, guard sbom [--spdx])
    → emits CycloneDX 1.5 (default) or SPDX 2.3 JSON straight from the lockfile,

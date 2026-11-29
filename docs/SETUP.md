@@ -314,6 +314,12 @@ Tips:
   `targets/trusted_root.json` from `github.com/sigstore/root-signing`, bump
   `RootFetched` in `internal/sigstore/trustroot.go`, run `go test ./...`
   (the recorded bundles must still verify) and rebuild.
+- **Refreshing the provenance fixtures.** The SCT check rebuilds the
+  precertificate from the Fulcio leaf, so a future Fulcio cert shape could
+  show a real package as INVALID. If that happens, record a current bundle
+  (`GET <registry>/-/npm/v1/attestations/<name>@<version>`, read-only) into
+  `internal/attestation/testdata/` next to the existing ones, add it to the
+  `fixtures` table in `rekor_test.go`, and fix the check until it verifies.
 - **`license-deny:` / `license-allow:` gate dependency licenses.** Deny-list SPDX
   ids (`GPL-3.0`, `AGPL-3.0`, …) to BLOCK installed packages that declare them, or
   switch to allowlist mode with `license-allow:` so only the listed licenses pass
