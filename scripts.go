@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -209,7 +210,7 @@ func handleScripts(dir, manager string, cfg config.Config, appr *approvals.File)
 // diff), shown prominently because "newly opened a socket" is higher signal
 // than the absolute capability list.
 func promptApproval(key string, rep scanner.Report, runtime string, cfg config.Config, newCaps []scanner.Finding, sdist bool) approvals.Decision {
-	printScanReport(key, rep, sdist)
+	hidden := printScanReport(key, rep, sdist)
 	if len(newCaps) > 0 {
 		fmt.Println("   " + ui.Warn() + " NEW since the previous version:")
 		for _, f := range newCaps {
@@ -223,7 +224,7 @@ func promptApproval(key string, rep scanner.Report, runtime string, cfg config.C
 		} else {
 			fmt.Printf("   Script would run BOXED: no network, package dir only (%s).\n", runtime)
 		}
-		if promptYN("   Allow?") {
+		if askApprove("   Allow?", hidden, rep) {
 			return approvals.ApprovedBoxed
 		}
 		return approvals.Denied
@@ -236,7 +237,7 @@ func promptApproval(key string, rep scanner.Report, runtime string, cfg config.C
 	}
 	fmt.Println("   " + ui.Warn() + " No container runtime found (docker/podman).")
 	fmt.Println("   Running this " + map[bool]string{false: "script", true: "build"}[sdist] + " means executing its code on your machine, UNCONTAINED.")
-	if promptYN("   Run uncontained anyway?") {
+	if askApprove("   Run uncontained anyway?", hidden, rep) {
 		return approvals.ApprovedUncontained
 	}
 	return approvals.Denied
@@ -244,7 +245,8 @@ func promptApproval(key string, rep scanner.Report, runtime string, cfg config.C
 
 // printScanReport shows what a package would run and what the static scan saw —
 // the facts behind the approval question, also printed when no one can answer.
-func printScanReport(key string, rep scanner.Report, sdist bool) {
+// hidden reports that a command was too long to show whole (headTail cut it).
+func printScanReport(key string, rep scanner.Report, sdist bool) (hidden bool) {
 	what := "install scripts"
 	if sdist {
 		what = "a source build (setup.py / build backend)"
@@ -260,7 +262,9 @@ func printScanReport(key string, rep scanner.Report, sdist bool) {
 	}
 	sort.Strings(phases) // stable order; map iteration is random
 	for _, phase := range phases {
-		fmt.Printf("   %s: %s\n", printable(phase), wrapIndent(headTail(printable(rep.Scripts[phase]), 4096), 76, "      "))
+		cmd := printable(rep.Scripts[phase])
+		hidden = hidden || len(cmd) > promptCmdMax
+		fmt.Printf("   %s: %s\n", printable(phase), wrapIndent(headTail(cmd, promptCmdMax), 76, "      "))
 	}
 	if len(rep.Findings) > 0 {
 		fmt.Println("   static scan:")
@@ -270,6 +274,7 @@ func printScanReport(key string, rep scanner.Report, sdist bool) {
 	} else {
 		fmt.Println("   static scan: no capability flags")
 	}
+	return hidden
 }
 
 // runApproved executes an approved script with the strongest containment the
@@ -646,6 +651,46 @@ func yamlScalar(v string) (string, bool) {
 		return "", false
 	}
 	return v, true
+}
+
+// promptCmdMax is how much of one command the prompt shows before cutting.
+const promptCmdMax = 4096
+
+// askApprove asks q. When part of a command was hidden it will not take a yes
+// for code the human hasn't seen: 'v' prints every command in full, and 'y'
+// is refused (re-asked) until 'v' was chosen in this prompt. Default No.
+func askApprove(q string, hidden bool, rep scanner.Report) bool {
+	if !hidden {
+		return promptYN(q)
+	}
+	sc := bufio.NewScanner(os.Stdin)
+	sc.Buffer(make([]byte, 64*1024), 1<<20)
+	viewed := false
+	for {
+		fmt.Printf("%s [v = view the full command / y / N] ", q)
+		if !sc.Scan() {
+			return false
+		}
+		switch strings.ToLower(strings.TrimSpace(sc.Text())) {
+		case "v", "view":
+			phases := make([]string, 0, len(rep.Scripts))
+			for p := range rep.Scripts {
+				phases = append(phases, p)
+			}
+			sort.Strings(phases)
+			for _, p := range phases {
+				fmt.Printf("   %s (full): %s\n", printable(p), wrapIndent(printable(rep.Scripts[p]), 76, "      "))
+			}
+			viewed = true
+		case "y", "yes":
+			if viewed {
+				return true
+			}
+			fmt.Println("   Part of the command is hidden — press v to read all of it before approving.")
+		default:
+			return false
+		}
+	}
 }
 
 // headTail keeps a long command readable at the prompt: past max bytes it
