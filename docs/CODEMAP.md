@@ -59,8 +59,9 @@ Companion to [DESIGN.md](DESIGN.md) (the *why*) and [README.md](../README.md) (t
  │   ├── license/license.go      license-deny/allow gate on installed deps' SPDX ids
  │   ├── unused/unused.go        declared-but-unused deps: bounded Lstat walk (no symlinks,
  │                               regular files, size/count caps), script bins, tool-config
- │                               shorthands, @types; unused/jsscan.go = comment/string-aware
- │                               import finder (tokenizer, not a parser)
+ │                               shorthands, @types; unused/sources.go = scripts/bins, tool
+ │                               configs, @types; unused/jsscan.go = comment/string-aware
+ │                               import finder (tokenizer, not a parser); open_*.go = no-follow open
  │   ├── advisory/osv.go         OSV.dev known-bad feed client (Check = batch ids;
  │   │                           Severities = per-vuln detail for tiering; Blocks;
  │   │                           BlockingVersions = severity-tiered resolve-time filter, all ids/version)
@@ -288,7 +289,7 @@ the shared history.
 | Build-provenance verification | `attestation/attestation.go` — `verifyOne` (DSSE + Fulcio chain) then `bindStatement` (digest bind + signer↔source repo via `githubRepoPath`); gated by `flag: provenance`, wired in `gates.go` `checkProvenance` |
 | License-policy gate | `license/license.go` (SPDX deny/allow); wired in `gates.go` `checkLicenses` |
 | SBOM output (CycloneDX / SPDX) | `sbom/sbom.go`; `cmd_sbom.go` `cmdSbom` |
-| `guard unused` heuristics (what counts as "used") | `unused/jsscan.go` `findImports` (code); `unused/unused.go` `manifestUses` (scripts/bins), `configKind` + `configCandidates` (tool configs), `typesUses` (@types); walk caps are the `max*` vars |
+| `guard unused` heuristics (what counts as "used") | `unused/jsscan.go` `findImports` (code); `unused/sources.go` `manifestUses` (scripts/bins, `knownBins`), `configKind` + `configCandidates` (tool configs), `typesUses` (@types); walk + caps (`max*` vars) in `unused/unused.go` |
 | `guard why` dependency graph | `lockfile/graph.go` (`BuildGraph` / `Paths`); `cmd_why.go` `cmdWhy` |
 | Another lockfile format | `lockfile/altlock.go` + dispatch in `lockfile.go` `parseNamed`; set `Pkg.FromRegistry` if the format omits tarball URLs, `Pkg.Ecosystem` if it isn't npm |
 | pip / requirements.txt behavior | parser `lockfile/requirements.go`; PyPI lookups `freshness.go` (`pypiPublishTime`/`pypiLatestSafe`); `config.RegistryFor`; install filter `registry/pypi.go`; `cmd_init.go` `detectManager` ("pip"), `cmd_install.go` `installPip` / `buildInstall("pip")` / `pipEnv`, ecosystem gates in `cmdCheck`/`gatherCheck`/`installGates`/`checkLockfileIntegrity` |
