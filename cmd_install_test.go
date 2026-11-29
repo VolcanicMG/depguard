@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -183,5 +184,34 @@ func TestShrinkwrapAloneIsChecked(t *testing.T) {
 	}
 	if res.OK {
 		t.Errorf("an off-registry shrinkwrap entry passed the check: %+v", res)
+	}
+}
+
+// Item 6 (contract: Berry install keeps working): Berry rejects
+// --ignore-scripts, so its scripts go off via YARN_ENABLE_SCRIPTS=false;
+// classic keeps the flag.
+func TestBuildInstallYarnClassicVsBerry(t *testing.T) {
+	classic := t.TempDir()
+	os.WriteFile(filepath.Join(classic, "yarn.lock"), []byte("# yarn lockfile v1\n\na@^1:\n  version \"1.0.0\"\n"), 0o644)
+	berry := t.TempDir()
+	os.WriteFile(filepath.Join(berry, "yarn.lock"), []byte("__metadata:\n  version: 8\n\n\"a@npm:^1\":\n  version: 1.0.0\n"), 0o644)
+
+	has := func(xs []string, x string) bool { return slices.Contains(xs, x) }
+	c := buildInstall(installManager(classic, "yarn"), "ci", nil, "http://p", true)
+	if !has(c.args, "--ignore-scripts") || has(c.env, "YARN_ENABLE_SCRIPTS=false") {
+		t.Errorf("classic: args %v env %v", c.args, c.env)
+	}
+	b := buildInstall(installManager(berry, "yarn"), "ci", nil, "http://p", true)
+	if b.name != "yarn" || has(b.args, "--ignore-scripts") || !has(b.env, "YARN_ENABLE_SCRIPTS=false") || !has(b.env, "YARN_NPM_REGISTRY_SERVER=http://p") {
+		t.Errorf("berry: args %v env %v", b.args, b.env)
+	}
+	if b.args[0] != "install" || !has(b.args, "--immutable") || has(b.args, "--frozen-lockfile") {
+		t.Errorf("berry ci must be install --immutable: %v", b.args)
+	}
+	if b := buildInstall("yarn-berry", "install", nil, "http://p", false); has(b.env, "YARN_ENABLE_SCRIPTS=false") {
+		t.Errorf("ignore-scripts off still disabled berry scripts: %v", b.env)
+	}
+	if got := installManager(berry, "pnpm"); got != "pnpm" {
+		t.Errorf("installManager touched a non-yarn manager: %q", got)
 	}
 }

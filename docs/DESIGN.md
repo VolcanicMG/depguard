@@ -1057,6 +1057,9 @@ Five capabilities added in one pass:
    → guard install now detects the manager from the lockfile and routes npm,
      pnpm, AND yarn through the same ephemeral cooldown proxy (registry override
      by flag for npm/pnpm, by env for yarn berry). Closes the loudest §11d gap.
+     Scripts off: --ignore-scripts for npm/pnpm/yarn classic; yarn Berry (no
+     such flag — it rejects it) gets YARN_ENABLE_SCRIPTS=false in the env, and
+     its ci is `install --immutable`.
      v1.4.0: boxed script approval for pnpm (real .pnpm/<name>@<ver> dirs,
      respecting onlyBuiltDependencies — guard only narrows what pnpm would run:
      keys are read exactly, unreadable build config runs nothing, and the pnpm

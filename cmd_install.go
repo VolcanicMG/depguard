@@ -69,11 +69,34 @@ func buildInstall(mgr, sub string, userArgs []string, proxyURL string, ignoreScr
 		// No --registry flag: yarn berry errors on unknown flags, so route via
 		// env only (both generations honor the registry env vars above).
 		return installInvocation{"yarn", withScripts(frozenArgs(sub, userArgs)), regEnv}
+	case "yarn-berry":
+		// Berry has no --ignore-scripts (it rejects the flag): scripts go off
+		// through its own setting, in the env so a .yarnrc.yml can't turn
+		// them back on.
+		env := append([]string{}, regEnv...)
+		if ignoreScripts {
+			env = append(env, "YARN_ENABLE_SCRIPTS=false")
+		}
+		args := append([]string{sub}, userArgs...)
+		if sub == "ci" { // berry's frozen install is --immutable
+			args = append(append([]string{"install"}, userArgs...), "--immutable")
+		}
+		return installInvocation{"yarn", args, env}
 	default: // npm
 		args := append([]string{sub}, userArgs...)
 		args = append(args, "--registry="+proxyURL) // CLI flag beats any .npmrc
 		return installInvocation{"npm", withScripts(args), regEnv}
 	}
+}
+
+// installManager refines detectManager's answer for buildInstall: "yarn"
+// becomes "yarn-berry" when yarn.lock is the Berry dialect, whose script
+// switch is an env setting, not a flag.
+func installManager(dir, mgr string) string {
+	if mgr == "yarn" && lockfile.YarnBerry(dir) {
+		return "yarn-berry"
+	}
+	return mgr
 }
 
 // frozenArgs builds [subcmd, userArgs...] for pnpm/yarn, mapping the npm-style
@@ -134,7 +157,7 @@ func cmdInstall(npmCmd string, npmArgs []string) error {
 	// as env vars (yarn, which rejects an unknown --registry flag on berry but
 	// honors YARN_NPM_REGISTRY_SERVER / YARN_REGISTRY over its rc), so a
 	// repo-level registry setting can't route around the filter on any manager.
-	inv := buildInstall(mgr, npmCmd, npmArgs, proxy.URL(), cfg.IgnoreScripts)
+	inv := buildInstall(installManager(dir, mgr), npmCmd, npmArgs, proxy.URL(), cfg.IgnoreScripts)
 	pm := exec.Command(inv.name, inv.args...)
 	pm.Stdout, pm.Stderr, pm.Stdin = os.Stdout, os.Stderr, os.Stdin
 	pm.Env = append(os.Environ(), inv.env...)
