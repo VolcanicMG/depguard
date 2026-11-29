@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -68,7 +69,10 @@ func buildInstall(mgr, sub string, userArgs []string, proxyURL string, ignoreScr
 	case "yarn":
 		// No --registry flag: yarn berry errors on unknown flags, so route via
 		// env only (both generations honor the registry env vars above).
-		return installInvocation{"yarn", withScripts(frozenArgs(sub, userArgs)), regEnv}
+		// YARN_IGNORE_PATH=1: a repo's `yarn-path` must not swap in its own
+		// (unboxed) yarn binary for the one guard vetted.
+		env := append(append([]string{}, regEnv...), "YARN_IGNORE_PATH=1")
+		return installInvocation{"yarn", withScripts(frozenArgs(sub, userArgs)), env}
 	case "yarn-berry":
 		// Berry has no --ignore-scripts (it rejects the flag): scripts go off
 		// through its own setting, in the env so a .yarnrc.yml can't turn
@@ -89,14 +93,37 @@ func buildInstall(mgr, sub string, userArgs []string, proxyURL string, ignoreScr
 	}
 }
 
+// yarnVersion asks the yarn BINARY what it is — never the repo's yarn.lock,
+// which an attacker writes (a fake __metadata line on a classic yarn would
+// drop --ignore-scripts and run scripts unboxed). It runs outside the repo
+// with YARN_IGNORE_PATH=1 so no repo-pinned yarn (yarnPath / yarn-path) runs.
+// A var so tests can stub it.
+var yarnVersion = func() (string, error) {
+	cmd := exec.Command("yarn", "--version")
+	cmd.Dir = os.TempDir()
+	cmd.Env = append(os.Environ(), "YARN_IGNORE_PATH=1")
+	out, err := cmd.Output()
+	return strings.TrimSpace(string(out)), err
+}
+
 // installManager refines detectManager's answer for buildInstall: "yarn"
-// becomes "yarn-berry" when yarn.lock is the Berry dialect, whose script
-// switch is an env setting, not a flag.
-func installManager(dir, mgr string) string {
-	if mgr == "yarn" && lockfile.YarnBerry(dir) {
-		return "yarn-berry"
+// becomes "yarn-berry" when the yarn binary is ≥2, whose script switch is an
+// env setting, not a flag. An unknown yarn version fails closed: guard can't
+// tell which switch turns its scripts off.
+func installManager(mgr string) (string, error) {
+	if mgr != "yarn" {
+		return mgr, nil
 	}
-	return mgr
+	v, err := yarnVersion()
+	major, _, _ := strings.Cut(v, ".")
+	n, cerr := strconv.Atoi(major)
+	switch {
+	case err != nil || cerr != nil || n < 1:
+		return "", fmt.Errorf("can't tell which yarn this is (yarn --version: %q, %v) — refusing to install: guard must know how to turn its lifecycle scripts off", v, err)
+	case n == 1:
+		return "yarn", nil
+	}
+	return "yarn-berry", nil
 }
 
 // frozenArgs builds [subcmd, userArgs...] for pnpm/yarn, mapping the npm-style
@@ -139,6 +166,12 @@ func cmdInstall(npmCmd string, npmArgs []string) error {
 	if mgr == "pip" {
 		return installPip(dir, cfg, npmCmd, npmArgs)
 	}
+	// Which yarn (classic vs Berry) is decided by the binary, before anything
+	// resolves: the two turn scripts off differently.
+	imgr, err := installManager(mgr)
+	if err != nil {
+		return err
+	}
 	// Waivers feed both the proxy's OSV filter and the post-install gates.
 	wf, err := waivers.Load(dir)
 	if err != nil {
@@ -157,7 +190,7 @@ func cmdInstall(npmCmd string, npmArgs []string) error {
 	// as env vars (yarn, which rejects an unknown --registry flag on berry but
 	// honors YARN_NPM_REGISTRY_SERVER / YARN_REGISTRY over its rc), so a
 	// repo-level registry setting can't route around the filter on any manager.
-	inv := buildInstall(installManager(dir, mgr), npmCmd, npmArgs, proxy.URL(), cfg.IgnoreScripts)
+	inv := buildInstall(imgr, npmCmd, npmArgs, proxy.URL(), cfg.IgnoreScripts)
 	pm := exec.Command(inv.name, inv.args...)
 	pm.Stdout, pm.Stderr, pm.Stdin = os.Stdout, os.Stderr, os.Stdin
 	pm.Env = append(os.Environ(), inv.env...)

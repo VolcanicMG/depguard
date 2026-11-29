@@ -188,23 +188,32 @@ func TestShrinkwrapAloneIsChecked(t *testing.T) {
 	}
 }
 
-// Item 6 (contract: Berry install keeps working): Berry rejects
-// --ignore-scripts, so its scripts go off via YARN_ENABLE_SCRIPTS=false;
-// classic keeps the flag.
-func TestBuildInstallYarnClassicVsBerry(t *testing.T) {
-	classic := t.TempDir()
-	os.WriteFile(filepath.Join(classic, "yarn.lock"), []byte("# yarn lockfile v1\n\na@^1:\n  version \"1.0.0\"\n"), 0o644)
-	berry := t.TempDir()
-	os.WriteFile(filepath.Join(berry, "yarn.lock"), []byte("__metadata:\n  version: 8\n\n\"a@npm:^1\":\n  version: 1.0.0\n"), 0o644)
+// stubYarn makes yarnVersion report v (or fail when err != nil).
+func stubYarn(t *testing.T, v string, err error) {
+	t.Helper()
+	orig := yarnVersion
+	yarnVersion = func() (string, error) { return v, err }
+	t.Cleanup(func() { yarnVersion = orig })
+}
 
+// Item 6 + N3: classic vs Berry is decided by the yarn BINARY, never the
+// lockfile. Berry rejects --ignore-scripts, so its scripts go off via
+// YARN_ENABLE_SCRIPTS=false; classic keeps the flag (+ YARN_IGNORE_PATH=1).
+func TestBuildInstallYarnClassicVsBerry(t *testing.T) {
 	has := func(xs []string, x string) bool { return slices.Contains(xs, x) }
-	c := buildInstall(installManager(classic, "yarn"), "ci", nil, "http://p", true)
-	if !has(c.args, "--ignore-scripts") || has(c.env, "YARN_ENABLE_SCRIPTS=false") {
-		t.Errorf("classic: args %v env %v", c.args, c.env)
+
+	stubYarn(t, "1.22.22", nil)
+	m, err := installManager("yarn")
+	c := buildInstall(m, "ci", nil, "http://p", true)
+	if err != nil || !has(c.args, "--ignore-scripts") || has(c.env, "YARN_ENABLE_SCRIPTS=false") || !has(c.env, "YARN_IGNORE_PATH=1") {
+		t.Errorf("classic: %v args %v env %v", err, c.args, c.env)
 	}
-	b := buildInstall(installManager(berry, "yarn"), "ci", nil, "http://p", true)
-	if b.name != "yarn" || has(b.args, "--ignore-scripts") || !has(b.env, "YARN_ENABLE_SCRIPTS=false") || !has(b.env, "YARN_NPM_REGISTRY_SERVER=http://p") {
-		t.Errorf("berry: args %v env %v", b.args, b.env)
+
+	stubYarn(t, "4.5.1", nil)
+	m, err = installManager("yarn")
+	b := buildInstall(m, "ci", nil, "http://p", true)
+	if err != nil || b.name != "yarn" || has(b.args, "--ignore-scripts") || !has(b.env, "YARN_ENABLE_SCRIPTS=false") || !has(b.env, "YARN_NPM_REGISTRY_SERVER=http://p") {
+		t.Errorf("berry: %v args %v env %v", err, b.args, b.env)
 	}
 	if b.args[0] != "install" || !has(b.args, "--immutable") || has(b.args, "--frozen-lockfile") {
 		t.Errorf("berry ci must be install --immutable: %v", b.args)
@@ -212,8 +221,34 @@ func TestBuildInstallYarnClassicVsBerry(t *testing.T) {
 	if b := buildInstall("yarn-berry", "install", nil, "http://p", false); has(b.env, "YARN_ENABLE_SCRIPTS=false") {
 		t.Errorf("ignore-scripts off still disabled berry scripts: %v", b.env)
 	}
-	if got := installManager(berry, "pnpm"); got != "pnpm" {
-		t.Errorf("installManager touched a non-yarn manager: %q", got)
+	if got, err := installManager("pnpm"); got != "pnpm" || err != nil {
+		t.Errorf("installManager touched a non-yarn manager: %q %v", got, err)
+	}
+}
+
+// N3: a Berry-looking yarn.lock (attacker-written __metadata) on a CLASSIC
+// yarn binary keeps --ignore-scripts; an unknown yarn refuses the install.
+func TestYarnDialectFromBinaryNotLockfile(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "yarn.lock"), []byte("__metadata:\n  version: 8\n\n\"a@npm:^1\":\n  version: 1.0.0\n"), 0o644)
+	stubYarn(t, "1.22.22", nil)
+	m, err := installManager(detectManager(dir))
+	if err != nil || m != "yarn" || !slices.Contains(buildInstall(m, "install", nil, "http://p", true).args, "--ignore-scripts") {
+		t.Errorf("classic binary + __metadata lockfile: %q %v — --ignore-scripts must stay", m, err)
+	}
+	for _, v := range []string{"", "garbage", "0.27.5"} {
+		stubYarn(t, v, nil)
+		if _, err := installManager("yarn"); err == nil {
+			t.Errorf("yarn --version %q accepted", v)
+		}
+	}
+	stubYarn(t, "", errors.New("exec: yarn: not found"))
+	if _, err := installManager("yarn"); err == nil {
+		t.Error("a failed yarn probe was not refused")
+	}
+	t.Chdir(dir)
+	if err := cmdInstall("install", nil); err == nil || !strings.Contains(err.Error(), "can't tell which yarn") {
+		t.Errorf("install with an unknown yarn: %v", err)
 	}
 }
 

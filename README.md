@@ -430,8 +430,10 @@ others leave.
   covers npm and pnpm (only what pnpm's own `onlyBuiltDependencies` policy would
   build, and only in pnpm's default isolated `node_modules/.pnpm` layout — a custom
   virtual store, the global virtual store or a hoisted/pnp linker runs nothing); under
-  **yarn** scripts stay disabled (classic: `--ignore-scripts`; Berry, which has no
-  such flag: `YARN_ENABLE_SCRIPTS=false`, and `guard ci` → `install --immutable`) and guard
+  **yarn** scripts stay disabled (classic: `--ignore-scripts` + `YARN_IGNORE_PATH=1`;
+  Berry, which has no such flag: `YARN_ENABLE_SCRIPTS=false`, and `guard ci` →
+  `install --immutable` — which one is decided by the yarn **binary's** version, never
+  the repo's `yarn.lock`; an unknown yarn refuses the install) and guard
   says so. An entry with no integrity hash (any manager: bundled, git,
   `file:`) re-prompts every time and a yes for it is never saved — there's nothing to
   bind it to, and an unbound approval would match any bytes. An unbound decision

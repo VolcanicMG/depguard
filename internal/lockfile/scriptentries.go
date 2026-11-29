@@ -231,21 +231,6 @@ func bindableIntegrity(pkgs []Pkg) []Pkg {
 	return out
 }
 
-// YarnBerry reports whether dir/yarn.lock is the Berry (v2+) dialect, which
-// opens with a __metadata block.
-func YarnBerry(dir string) bool {
-	raw, err := os.ReadFile(filepath.Join(dir, "yarn.lock"))
-	if err != nil {
-		return false
-	}
-	for _, ln := range lines(raw) {
-		if strings.HasPrefix(ln, "__metadata:") {
-			return true
-		}
-	}
-	return false
-}
-
 // ValidPath reports whether rel is a plain package path as a lockfile or the
 // virtual store spells it: (<seg>/)*node_modules/<npm-name>, '/'-separated,
 // with no empty, "." or ".." segment and no '\\', ':', ',' or control byte
