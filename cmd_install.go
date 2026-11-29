@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"depguard/internal/approvals"
@@ -231,6 +232,7 @@ func cmdInstall(npmCmd string, npmArgs []string) error {
 	pm := exec.Command(inv.name, inv.args...)
 	pm.Stdout, pm.Stderr, pm.Stdin = os.Stdout, os.Stderr, os.Stdin
 	pm.Env = append(os.Environ(), inv.env...)
+	installStart := time.Now()
 	npmErr := pm.Run()
 
 	// 3. Tell the human what the filter hid and why — even when npm failed,
@@ -262,7 +264,7 @@ func cmdInstall(npmCmd string, npmArgs []string) error {
 	// deferred and says so. The lockfile re-check above already
 	// ran over all three managers.
 	if cfg.IgnoreScripts {
-		if err := handleScripts(dir, mgr, cfg, appr); err != nil {
+		if err := handleScripts(dir, mgr, cfg, appr, installStart); err != nil {
 			return err
 		}
 		// The ROOT project's own lifecycle scripts were also skipped by

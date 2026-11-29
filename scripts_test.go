@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"depguard/internal/approvals"
 	"depguard/internal/config"
@@ -116,7 +117,7 @@ func npmScriptProject(t *testing.T, name, integrity string) string {
 // No lockfile → nothing to do, no error.
 func TestHandleScriptsNoLockfile(t *testing.T) {
 	appr, _ := approvals.Load(t.TempDir())
-	if err := handleScripts(t.TempDir(), "npm", config.Config{}, appr); err != nil {
+	if err := handleScripts(t.TempDir(), "npm", config.Config{}, appr, time.Time{}); err != nil {
 		t.Fatalf("handleScripts without a lockfile: %v", err)
 	}
 }
@@ -128,7 +129,7 @@ func TestHandleScriptsNonInteractiveSkipsUnknown(t *testing.T) {
 	dir := npmScriptProject(t, "newpkg", "sha512-A")
 	appr, _ := approvals.Load(dir)
 	_, stderr := captureStd(t, func() {
-		if err := handleScripts(dir, "npm", config.Config{}, appr); err != nil {
+		if err := handleScripts(dir, "npm", config.Config{}, appr, time.Time{}); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -150,7 +151,7 @@ func TestHandleScriptsDeniedSkips(t *testing.T) {
 	dir := npmScriptProject(t, "badpkg", "sha512-A")
 	appr, _ := approvals.Load(dir)
 	appr.Set("badpkg@1.0.0", approvals.Denied, "", "sha512-A")
-	_, stderr := captureStd(t, func() { _ = handleScripts(dir, "npm", config.Config{}, appr) })
+	_, stderr := captureStd(t, func() { _ = handleScripts(dir, "npm", config.Config{}, appr, time.Time{}) })
 	if !strings.Contains(stderr, "badpkg@1.0.0 — scripts denied previously, skipping") {
 		t.Errorf("denial not reported:\n%s", stderr)
 	}
@@ -162,7 +163,7 @@ func TestHandleScriptsIntegrityChangeReprompts(t *testing.T) {
 	dir := npmScriptProject(t, "movedpkg", "sha512-NEW")
 	appr, _ := approvals.Load(dir)
 	appr.Set("movedpkg@1.0.0", approvals.ApprovedBoxed, "", "sha512-OLD")
-	_, stderr := captureStd(t, func() { _ = handleScripts(dir, "npm", config.Config{}, appr) })
+	_, stderr := captureStd(t, func() { _ = handleScripts(dir, "npm", config.Config{}, appr, time.Time{}) })
 	if !strings.Contains(stderr, "approval for movedpkg@1.0.0 was for a different tarball (integrity changed) — re-review") ||
 		!strings.Contains(stderr, "no one was here to approve") {
 		t.Errorf("integrity change not re-reviewed:\n%s", stderr)
@@ -177,7 +178,7 @@ func TestHandleScriptsBindsLegacyApproval(t *testing.T) {
 	appr, _ := approvals.Load(dir)
 	appr.Set("oldpkg@1.0.0", approvals.ApprovedBoxed, "", "")
 	_, stderr := captureStd(t, func() {
-		if err := handleScripts(dir, "npm", config.Config{}, appr); err != nil {
+		if err := handleScripts(dir, "npm", config.Config{}, appr, time.Time{}); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -216,7 +217,7 @@ func TestHandleScriptsRefusesEscapingKey(t *testing.T) {
 	appr.Set("src@1.0.0", approvals.ApprovedUncontained, "", "sha512-A")
 	appr.Set("link@1.0.0", approvals.ApprovedUncontained, "", "sha512-B")
 	_, stderr := captureStd(t, func() {
-		if err := handleScripts(dir, "npm", config.Config{}, appr); err != nil {
+		if err := handleScripts(dir, "npm", config.Config{}, appr, time.Time{}); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -259,7 +260,7 @@ func TestHandleScriptsPnpmReachesApproval(t *testing.T) {
 	dir := pnpmScriptProject(t, "{integrity: sha512-E}", `{"pnpm":{"onlyBuiltDependencies":["esb"]}}`)
 	appr, _ := approvals.Load(dir)
 	_, stderr := captureStd(t, func() {
-		if err := handleScripts(dir, "pnpm", config.Config{}, appr); err != nil {
+		if err := handleScripts(dir, "pnpm", config.Config{}, appr, time.Time{}); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -276,7 +277,7 @@ func TestHandleScriptsPnpmPolicyNarrows(t *testing.T) {
 	appr, _ := approvals.Load(dir)
 	appr.Set("esb@1.0.0", approvals.ApprovedUncontained, "", "sha512-E")
 	_, stderr := captureStd(t, func() {
-		if err := handleScripts(dir, "pnpm", config.Config{}, appr); err != nil {
+		if err := handleScripts(dir, "pnpm", config.Config{}, appr, time.Time{}); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -293,7 +294,7 @@ func TestHandleScriptsPnpmNoHashFailsClosed(t *testing.T) {
 	appr, _ := approvals.Load(dir)
 	appr.Set("esb@1.0.0", approvals.ApprovedUncontained, "", "")
 	_, stderr := captureStd(t, func() {
-		if err := handleScripts(dir, "pnpm", config.Config{}, appr); err != nil {
+		if err := handleScripts(dir, "pnpm", config.Config{}, appr, time.Time{}); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -309,7 +310,7 @@ func TestHandleScriptsYarnDeferred(t *testing.T) {
 	}
 	appr, _ := approvals.Load(dir)
 	_, stderr := captureStd(t, func() {
-		if err := handleScripts(dir, "yarn", config.Config{}, appr); err != nil {
+		if err := handleScripts(dir, "yarn", config.Config{}, appr, time.Time{}); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -356,7 +357,7 @@ func TestPnpmBuildPolicy(t *testing.T) {
 		{"dangerouslyAllowAllBuilds not honored", `{"pnpm":{"dangerouslyAllowAllBuilds":true}}`, "", "10.0.0", map[string]bool{"a": false}},
 	}
 	for _, c := range cases {
-		allow, problem := pnpmBuildPolicy(writePolicyDir(t, c.pkgJSON, c.workspace, c.ran))
+		allow, problem := pnpmBuildPolicy(writePolicyDirT(t, c.pkgJSON, c.workspace, c.ran))
 		if problem != "" {
 			t.Errorf("%s: unexpected problem %q", c.name, problem)
 		}
@@ -408,7 +409,7 @@ func TestHandleScriptsSkipsNestedTurnedSymlink(t *testing.T) {
 	appr, _ := approvals.Load(dir)
 	appr.Set("b@1.0.0", approvals.ApprovedUncontained, "", "sha512-B")
 	_, stderr := captureStd(t, func() {
-		if err := handleScripts(dir, "npm", config.Config{}, appr); err != nil {
+		if err := handleScripts(dir, "npm", config.Config{}, appr, time.Time{}); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -425,7 +426,7 @@ func TestHandleScriptsNpmHashlessFailsClosed(t *testing.T) {
 	appr, _ := approvals.Load(dir)
 	appr.Set("nohash@1.0.0", approvals.ApprovedUncontained, "", "")
 	_, stderr := captureStd(t, func() {
-		if err := handleScripts(dir, "npm", config.Config{}, appr); err != nil {
+		if err := handleScripts(dir, "npm", config.Config{}, appr, time.Time{}); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -463,7 +464,7 @@ func TestHandleScriptsRefusesControlInKey(t *testing.T) {
 	lock := `{"lockfileVersion":3,"packages":{"node_modules/esc":{"version":"1.0.0\u001b[2K","integrity":"sha512-A"}}}`
 	os.WriteFile(filepath.Join(dir, "package-lock.json"), []byte(lock), 0o644)
 	appr, _ := approvals.Load(dir)
-	_, stderr := captureStd(t, func() { _ = handleScripts(dir, "npm", config.Config{}, appr) })
+	_, stderr := captureStd(t, func() { _ = handleScripts(dir, "npm", config.Config{}, appr, time.Time{}) })
 	if strings.Contains(stderr, "\x1b") || !strings.Contains(stderr, "carries control characters") {
 		t.Errorf("control byte in key not refused:\n%q", stderr)
 	}
@@ -493,7 +494,7 @@ func TestPnpmBuildPolicyUnreadableRunsNothing(t *testing.T) {
 		"workspace list file":       {`{}`, "onlyBuiltDependenciesFile: x.json\n"},
 		"never as map":              {`{}`, "neverBuiltDependencies:\n  a: true\n"},
 	} {
-		allow, problem := pnpmBuildPolicy(writePolicyDir(t, c.pkgJSON, c.workspace, "9.0.0"))
+		allow, problem := pnpmBuildPolicy(writePolicyDirT(t, c.pkgJSON, c.workspace, "9.0.0"))
 		if problem == "" || allow("a") || allow("b") || allow("zzz") {
 			t.Errorf("%s: problem=%q allow(a)=%v allow(zzz)=%v; want a problem and nothing allowed", name, problem, allow("a"), allow("zzz"))
 		}
@@ -508,7 +509,7 @@ func TestHandleScriptsPnpmUnreadablePolicy(t *testing.T) {
 	appr, _ := approvals.Load(dir)
 	appr.Set("esb@1.0.0", approvals.ApprovedUncontained, "", "sha512-E")
 	_, stderr := captureStd(t, func() {
-		if err := handleScripts(dir, "pnpm", config.Config{}, appr); err != nil {
+		if err := handleScripts(dir, "pnpm", config.Config{}, appr, time.Time{}); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -546,7 +547,7 @@ func TestHandleScriptsRefusesDirCreatedByEarlierRun(t *testing.T) {
 	}
 	t.Setenv("PATH", bin)
 	_, stderr := captureStd(t, func() {
-		if err := handleScripts(dir, "npm", config.Config{}, appr); err != nil {
+		if err := handleScripts(dir, "npm", config.Config{}, appr, time.Time{}); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -577,7 +578,7 @@ func TestHandleScriptsListsUnmatchedPnpm(t *testing.T) {
 	dir := pnpmScriptProject(t, "{integrity: sha512-E}", `{"pnpm":{"onlyBuiltDependencies":["esb"]}}`)
 	makeScriptPkg(t, dir, ".pnpm/hashed_0123456789abcdef/node_modules/hidden")
 	appr, _ := approvals.Load(dir)
-	_, stderr := captureStd(t, func() { _ = handleScripts(dir, "pnpm", config.Config{}, appr) })
+	_, stderr := captureStd(t, func() { _ = handleScripts(dir, "pnpm", config.Config{}, appr, time.Time{}) })
 	if !strings.Contains(stderr, "match no lockfile entry") || !strings.Contains(stderr, "hashed_0123456789abcdef/node_modules/hidden") {
 		t.Errorf("unmatched store package not reported:\n%s", stderr)
 	}
@@ -620,13 +621,13 @@ func TestPnpmPolicyNeverNarrowerThanPnpm(t *testing.T) {
 		"tag":                        "!!map {neverBuiltDependencies: [esbuild]}\n",
 		"directive":                  "%YAML 1.2\n---\nneverBuiltDependencies: [esbuild]\n",
 	} {
-		allow, problem := pnpmBuildPolicy(writePolicyDir(t, `{}`, ws, "9.0.0"))
+		allow, problem := pnpmBuildPolicy(writePolicyDirT(t, `{}`, ws, "9.0.0"))
 		if allow("esbuild") {
 			t.Errorf("%s: esbuild allowed (problem=%q) — pnpm would block it", name, problem)
 		}
 	}
 	// The plain form still works (and blocks only esbuild).
-	allow, problem := pnpmBuildPolicy(writePolicyDir(t, `{}`, "neverBuiltDependencies:\n  - esbuild\n", "9.0.0"))
+	allow, problem := pnpmBuildPolicy(writePolicyDirT(t, `{}`, "neverBuiltDependencies:\n  - esbuild\n", "9.0.0"))
 	if problem != "" || allow("esbuild") || !allow("other") {
 		t.Errorf("plain never-list: problem=%q esbuild=%v other=%v", problem, allow("esbuild"), allow("other"))
 	}
@@ -674,5 +675,27 @@ func TestAskApproveRequiresViewWhenHidden(t *testing.T) {
 	captureStd(t, func() { hidden = printScanReport("p@1", rep, false) })
 	if !hidden {
 		t.Error("printScanReport did not report the cut")
+	}
+}
+
+// writePolicyDirT is writePolicyDir plus the zero install start (no mtime bound).
+func writePolicyDirT(t *testing.T, pkgJSON, workspace, ran string) (string, time.Time) {
+	return writePolicyDir(t, pkgJSON, workspace, ran), time.Time{}
+}
+
+// M-2b': a .modules.yaml this install didn't write (older than the install
+// start) is not trusted — the narrower pnpm ≥10 reading applies.
+func TestPnpmPolicyIgnoresStaleModulesYAML(t *testing.T) {
+	dir := writePolicyDir(t, `{}`, "", "9.15.0")
+	if allow, _ := pnpmBuildPolicy(dir, time.Time{}); !allow("a") {
+		t.Fatal("setup: fresh pnpm 9 should build all")
+	}
+	old := time.Now().Add(-time.Hour)
+	os.Chtimes(filepath.Join(dir, "node_modules", ".modules.yaml"), old, old)
+	if allow, _ := pnpmBuildPolicy(dir, time.Now().Add(-time.Minute)); allow("a") {
+		t.Error("a .modules.yaml older than the install start was trusted")
+	}
+	if allow, _ := pnpmBuildPolicy(dir, old.Add(-time.Minute)); !allow("a") {
+		t.Error("a .modules.yaml written after the install start was not trusted")
 	}
 }

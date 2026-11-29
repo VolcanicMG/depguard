@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"depguard/internal/approvals"
 	"depguard/internal/box"
@@ -25,7 +26,9 @@ import (
 // handleScripts finds every installed package that wanted to run a lifecycle
 // script, and walks each through the ask-once approval flow. manager is the one
 // detectManager chose; it decides where package dirs and integrity come from.
-func handleScripts(dir, manager string, cfg config.Config, appr *approvals.File) error {
+// installStart is when the package manager started: install-written state
+// (pnpm's .modules.yaml) older than that is not trusted. Zero = no bound.
+func handleScripts(dir, manager string, cfg config.Config, appr *approvals.File, installStart time.Time) error {
 	entries, err := lockfile.ScriptEntries(dir, manager)
 	if errors.Is(err, lockfile.ErrYarnScripts) || errors.Is(err, lockfile.ErrPnpmLayout) {
 		fmt.Fprintf(os.Stderr, "guard: %s install ran with lifecycle scripts disabled. %v —\n"+
@@ -51,7 +54,7 @@ func handleScripts(dir, manager string, cfg config.Config, appr *approvals.File)
 	var allowBuild func(string) bool
 	if manager == "pnpm" {
 		var problem string
-		if allowBuild, problem = pnpmBuildPolicy(dir); problem != "" {
+		if allowBuild, problem = pnpmBuildPolicy(dir, installStart); problem != "" {
 			fmt.Fprintf(os.Stderr, "guard: %s — no dependency build scripts will run (guard only narrows what pnpm would build).\n", problem)
 		}
 	}
@@ -437,7 +440,7 @@ var pnpmBuildKeys = []string{"onlyBuiltDependencies", "neverBuiltDependencies", 
 // non-list value, onlyBuiltDependenciesFile, allowBuilds, a duplicated YAML
 // key — yields problem != "" and an allow that runs NOTHING.
 // dangerouslyAllowAllBuilds is not honored: that can only run fewer scripts.
-func pnpmBuildPolicy(dir string) (allow func(name string) bool, problem string) {
+func pnpmBuildPolicy(dir string, installStart time.Time) (allow func(name string) bool, problem string) {
 	none := func(string) bool { return false }
 	var only *[]string
 	var never []string
@@ -515,7 +518,7 @@ func pnpmBuildPolicy(dir string) (allow func(name string) bool, problem string) 
 	}
 	all := false
 	if only == nil {
-		ran := pnpmMajor(modulesYAMLPackageManager(dir))
+		ran := pnpmMajor(modulesYAMLPackageManager(dir, installStart))
 		declared := pnpmMajor(pkgManager)
 		all = ran >= 0 && ran < 10 && (declared < 0 || declared == ran)
 	}
@@ -529,8 +532,14 @@ func pnpmBuildPolicy(dir string) (allow func(name string) bool, problem string) 
 
 // modulesYAMLPackageManager is the "packageManager: pnpm@x" line pnpm records
 // in node_modules/.modules.yaml — the pnpm that actually installed the tree.
-func modulesYAMLPackageManager(dir string) string {
-	raw, err := os.ReadFile(filepath.Join(dir, "node_modules", ".modules.yaml"))
+// A file not rewritten by THIS install (mtime before installStart, compared at
+// 1 s resolution) could be a planted or stale one: "" (read as pnpm ≥10).
+func modulesYAMLPackageManager(dir string, installStart time.Time) string {
+	path := filepath.Join(dir, "node_modules", ".modules.yaml")
+	if fi, err := os.Stat(path); err != nil || fi.ModTime().Before(installStart.Truncate(time.Second)) {
+		return ""
+	}
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		return ""
 	}
