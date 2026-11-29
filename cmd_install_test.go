@@ -272,3 +272,18 @@ func TestCheckJSONAmbiguous(t *testing.T) {
 		t.Errorf("stdout = %q (%v)", out, jerr)
 	}
 }
+
+// N4: a Berry repo's committed yarn binary and plugins are repo code yarn runs
+// unboxed — listed for the notice (not refused: Berry repos commit them).
+func TestYarnRepoCode(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, ".yarnrc.yml"), []byte("nodeLinker: node-modules\nyarnPath: .yarn/releases/yarn-4.5.1.cjs\nplugins:\n  - path: .yarn/plugins/@yarnpkg/plugin-x.cjs\n    spec: \"@yarnpkg/plugin-x\"\n  - .yarn/plugins/evil.cjs\nenableTelemetry: false\n"), 0o644)
+	got := yarnRepoCode(dir)
+	want := []string{".yarn/releases/yarn-4.5.1.cjs", ".yarn/plugins/@yarnpkg/plugin-x.cjs", ".yarn/plugins/evil.cjs"}
+	if !slices.Equal(got, want) {
+		t.Errorf("yarnRepoCode = %q, want %q", got, want)
+	}
+	if got := yarnRepoCode(t.TempDir()); got != nil {
+		t.Errorf("no .yarnrc.yml: %q", got)
+	}
+}

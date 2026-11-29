@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -106,6 +107,37 @@ var yarnVersion = func() (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
+// yarnRepoCode lists the yarn code a Berry repo commits and yarn will EXECUTE
+// for the install: .yarnrc.yml's yarnPath (the yarn binary itself) and each
+// plugin path. Berry repos routinely commit these, so guard says so rather
+// than refusing.
+func yarnRepoCode(dir string) []string {
+	raw, err := os.ReadFile(filepath.Join(dir, ".yarnrc.yml"))
+	if err != nil {
+		return nil
+	}
+	var out []string
+	inPlugins := false
+	for _, ln := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		t := strings.TrimSpace(ln)
+		if ln != "" && ln[0] != ' ' && ln[0] != '-' {
+			inPlugins = strings.HasPrefix(ln, "plugins:")
+		}
+		unq := func(v string) string { return strings.Trim(strings.TrimSpace(v), `'"`) }
+		switch {
+		case strings.HasPrefix(ln, "yarnPath:"):
+			out = append(out, unq(strings.TrimPrefix(ln, "yarnPath:")))
+		case inPlugins && strings.HasPrefix(t, "- path:"):
+			out = append(out, unq(strings.TrimPrefix(t, "- path:")))
+		case inPlugins && strings.HasPrefix(t, "path:"):
+			out = append(out, unq(strings.TrimPrefix(t, "path:")))
+		case inPlugins && strings.HasPrefix(t, "- "):
+			out = append(out, unq(strings.TrimPrefix(t, "- ")))
+		}
+	}
+	return out
+}
+
 // installManager refines detectManager's answer for buildInstall: "yarn"
 // becomes "yarn-berry" when the yarn binary is ≥2, whose script switch is an
 // env setting, not a flag. An unknown yarn version fails closed: guard can't
@@ -171,6 +203,11 @@ func cmdInstall(npmCmd string, npmArgs []string) error {
 	imgr, err := installManager(mgr)
 	if err != nil {
 		return err
+	}
+	if imgr == "yarn-berry" {
+		for _, p := range yarnRepoCode(dir) {
+			fmt.Fprintf(os.Stderr, "guard: %s this repo runs its own yarn code %s: repo code, UNBOXED (guard can't contain the package manager itself)\n", ui.Warn(), printable(p))
+		}
 	}
 	// Waivers feed both the proxy's OSV filter and the post-install gates.
 	wf, err := waivers.Load(dir)
