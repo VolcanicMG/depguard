@@ -760,6 +760,11 @@ func TestPnpmWorkspaceAllowlistGrammar(t *testing.T) {
 		"unquoted @ item":          "neverBuiltDependencies:\n  - @x/esbuild\n",
 		"alias item":               "neverBuiltDependencies:\n  - *esb\n",
 		"escaped quoted item":      "neverBuiltDependencies:\n  - \"es\\u0062uild\"\n",
+		"bare CR in a comment":     "onlyBuiltDependencies: [esbuild] #\rneverBuiltDependencies: [esbuild]\n",
+		"bare CR (pnpm <10)":       "packages: [a] #\rneverBuiltDependencies: [esbuild]\n",
+		"NEL":                      "packages: [a] #\u0085neverBuiltDependencies: [esbuild]\n",
+		"U+2028":                   "packages: [a] #\u2028neverBuiltDependencies: [esbuild]\n",
+		"U+2029":                   "packages: [a] #\u2029neverBuiltDependencies: [esbuild]\n",
 	} {
 		allow, problem := pnpmBuildPolicy(writePolicyDir(t, `{}`, ws, "9.0.0"), time.Time{})
 		if allow("esbuild") {

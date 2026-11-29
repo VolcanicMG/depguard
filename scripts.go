@@ -637,8 +637,15 @@ func yamlTopList(raw []byte, key string) (list []string, present, understood boo
 // anchors, tags, flow mappings, indented keys, multi-docs…) returns a reason:
 // guard then runs NO dependency scripts rather than read it differently.
 func yamlOutsideGrammar(raw []byte) string {
+	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	// YAML (and js-yaml) also break lines on a bare CR, NEL, U+2028 and U+2029:
+	// split only on \n, a key hidden behind one (say, in a comment) would be
+	// invisible here but read by pnpm.
+	if strings.ContainsAny(text, "\r\u0085\u2028\u2029") {
+		return "has a line break other than \\n (bare CR, NEL, U+2028/2029)"
+	}
 	content := false
-	for n, ln := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+	for n, ln := range strings.Split(text, "\n") {
 		t := strings.TrimSpace(ln)
 		if t == "" || strings.HasPrefix(t, "#") {
 			continue
