@@ -3,6 +3,7 @@
 // recorded lockfile + node_modules layout into a temp dir and, where guard
 // shells out to a package manager, put a no-op stand-in on PATH.
 import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, delimiter } from 'node:path';
 
@@ -52,6 +53,38 @@ export function shimPath(names) {
     calls: () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : []),
     cleanup: () => rmSync(bin, { recursive: true, force: true }),
   };
+}
+
+/**
+ * Run guard on a real PTY (util-linux `script`) and type `input` into it — the
+ * only way to reach the interactive approval prompt, which needs a terminal on
+ * stdin. stdout and stderr arrive merged, as a human would see them.
+ * @param {string} guardBin - path to the guard binary
+ * @param {string} dir - project dir (cwd)
+ * @param {string[]} args - guard CLI args (shell-quoted here)
+ * @param {string} input - keystrokes, e.g. 'y\nv\ny\n'
+ * @param {Record<string,string>} [env] - extra env
+ * @returns {Promise<{ code: number, out: string }>}
+ */
+export function guardTTY(guardBin, dir, args, input, env = {}) {
+  const q = (a) => `'${a.replace(/'/g, `'\\''`)}'`;
+  return new Promise((resolve) => {
+    const p = spawn('script', ['-qec', [guardBin, ...args].map(q).join(' '), '/dev/null'], { cwd: dir, env: { ...process.env, ...env } });
+    let out = '';
+    p.stdout.on('data', (d) => (out += d));
+    p.stderr.on('data', (d) => (out += d));
+    p.on('close', (code) => resolve({ code, out: plain(out).replace(/\r/g, '') }));
+    p.stdin.end(input);
+  });
+}
+
+/** Does this machine have util-linux `script` (a PTY for prompt tests)? */
+export function hasScript() {
+  try {
+    return execFileSync('script', ['--version'], { stdio: 'pipe' }).toString().includes('util-linux');
+  } catch {
+    return false;
+  }
 }
 
 /** Write `files` ({relPath: content}) under dir, creating parent dirs. */

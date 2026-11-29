@@ -9,8 +9,8 @@ import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, sym
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MockRegistry } from './helpers/registry.mjs';
-import { makeProject, guard } from './helpers/run.mjs';
-import { copyFixture, merged, plain, shimPath, writeTree } from './helpers/fixtures.mjs';
+import { makeProject, guard, GUARD } from './helpers/run.mjs';
+import { copyFixture, guardTTY, hasScript, merged, plain, shimPath, writeTree } from './helpers/fixtures.mjs';
 
 const cleanups = [];
 afterAll(() => cleanups.forEach((c) => c()));
@@ -104,6 +104,9 @@ const MARK = `require('fs').writeFileSync(require('path').join(__dirname, 'marke
 // Tries to write THROUGH a hardlink into the shared store (pnpm's CAS).
 const TAMPER = `require('fs').appendFileSync(require('path').join(__dirname, 'shared.js'), '// tampered\\n');\n` + MARK;
 
+// A >4 KB command: the prompt cuts the middle; the payload sits at the tail.
+const LONG = `node mark.js; true ${'x'.repeat(5000)}; echo TAIL-PAYLOAD`;
+
 let reg;
 const SCRIPTED = ['pn-build', 'pn-blocked', 'pn-evil', 'ok-pkg', 'escape', 'linked', 'ws-dep'];
 
@@ -112,6 +115,7 @@ beforeAll(async () => {
   reg = await new MockRegistry().start();
   for (const n of SCRIPTED) reg.publish(n, '1.0.0', { ageDays: 100, scripts: { postinstall: 'node mark.js' } });
   reg.publish('pn-plain', '1.0.0', { ageDays: 100 });
+  reg.publish('long-cmd', '1.0.0', { ageDays: 100, scripts: { postinstall: LONG } });
 });
 afterAll(async () => reg?.stop());
 
@@ -338,5 +342,51 @@ describe.skipIf(!merged('lockgraph'))('npm-shrinkwrap.json alone is checked like
     const res = await guard(shrinkwrapOnly('https://evil.example.com/ok-pkg/-/ok-pkg-1.0.0.tgz'), ['check']);
     expect(res.code).not.toBe(0);
     expect(plain(res.stdout + res.stderr)).toContain('evil.example.com');
+  });
+});
+
+// L-6: a cut command can't be approved unseen. Driven on a real PTY.
+describe.skipIf(!merged('lockgraph') || !hasScript())('approval prompt for a cut (>4 KB) command', () => {
+  function longProject() {
+    const p = track(makeProject(reg.url));
+    writeFileSync(join(p.dir, 'package-lock.json'), JSON.stringify({
+      name: 'fixture', lockfileVersion: 3, packages: {
+        '': { name: 'fixture', version: '1.0.0' },
+        'node_modules/long-cmd': { version: '1.0.0', resolved: tgz('long-cmd'), integrity: sri('long-cmd'), hasInstallScript: true },
+      },
+    }));
+    writeTree(p.dir, {
+      'node_modules/long-cmd/package.json': JSON.stringify({ name: 'long-cmd', version: '1.0.0', scripts: { postinstall: LONG } }),
+      'node_modules/long-cmd/mark.js': MARK,
+    });
+    return p.dir;
+  }
+  const decision = (dir) => {
+    try {
+      return JSON.parse(readFileSync(join(dir, '.guard-approvals'), 'utf8')).packages['long-cmd@1.0.0']?.decision;
+    } catch {
+      return undefined;
+    }
+  };
+
+  it("refuses 'y' before 'v', and a following Enter denies", async () => {
+    const dir = longProject();
+    const shim = track(shimPath(['npm']));
+    const r = await guardTTY(GUARD, dir, ['install'], 'y\n\n', shim.env);
+    expect(r.out).toMatch(/bytes hidden/);
+    expect(r.out).toContain('Part of the command is hidden — press v');
+    expect(r.out).not.toContain('(full):');
+    expect(decision(dir) ?? 'denied').toBe('denied');
+    expect(existsSync(join(dir, 'node_modules/long-cmd/marker.txt'))).toBe(false);
+  });
+
+  it("'v' prints the whole command (tail included), then 'y' is accepted", async () => {
+    const dir = longProject();
+    const shim = track(shimPath(['npm']));
+    const r = await guardTTY(GUARD, dir, ['install'], 'v\ny\n', shim.env);
+    expect(r.out).toContain('postinstall (full):');
+    expect(r.out.replace(/\s+/g, '')).toContain('x'.repeat(5000) + ';echoTAIL-PAYLOAD');
+    expect(r.out).not.toContain('Part of the command is hidden');
+    expect(decision(dir)).toMatch(/^approved/);
   });
 });
