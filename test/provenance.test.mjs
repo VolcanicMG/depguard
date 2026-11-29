@@ -148,6 +148,12 @@ describe.skipIf(!merged('provenance'))('provenance — could-not-complete is DEG
     expect(r.code).toBe(0);
   });
 
+  it('HTTP 500 → DEGRADED gates under on-check-error: fail (like every layer)', async () => {
+    const r = await check('semver@7.7.2', null, { status: 500, onError: 'fail' });
+    expect(r.prov?.status).toBe('degraded');
+    expect(r.code).not.toBe(0);
+  });
+
   it('a clean 404 (nothing published) is NONE, not DEGRADED', async () => {
     reg.attestations.delete('semver@7.7.2');
     const p = makeProject(reg.url);

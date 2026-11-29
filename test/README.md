@@ -57,9 +57,10 @@ fails open by design, so tests pass either way).
 
 | File | Job |
 |---|---|
-| `helpers/registry.mjs` | `MockRegistry` — `publish(name, version, {ageDays, scripts, files})`, serves packuments + tarballs on a random port |
+| `helpers/registry.mjs` | `MockRegistry` — `publish(name, version, {ageDays, scripts, files})`, serves packuments + tarballs on a random port; `attest('name@ver', body, status)` serves `/-/npm/v1/attestations/name@ver` (recorded Sigstore responses) |
 | `helpers/pypi.mjs` | `MockPyPI` — `publish(name, version, {ageDays, sdist, files, requiresPython})` (`files` = a REAL sdist, served with its real sha256), serves PEP 691 JSON `/simple/<name>/` pages AND the JSON API (`/pypi/<name>/json`, `/pypi/<name>/<ver>/json`) from the same fabricated `upload-time`s, so both the install proxy and `guard check`'s cooldown run offline; other file URLs point at a closed port. `inTreeSdist(name, ver, {evil})` is the buildable fixture: `requires = []` + `backend-path = ["."]` and a `backend.py` that writes a minimal wheel with `zipfile` alone — so pip and the box build it with no build dependencies and no network; `evil` adds a connect to 203.0.113.1:80 in `build_wheel` |
 | `helpers/tar.mjs` | `packTgz(files, root='package')` — minimal USTAR+gzip encoder so fabricated tarballs (and sdists, rooted at `<name>-<version>`) need no tar dependency |
+| `helpers/fixtures.mjs` | fixture-only harness: `copyFixture`, `writeTree`, `shimPath` (no-op package manager on PATH), `plain` (strip ANSI), `merged(feature)` suite gate — see *Fixture-only suites* below |
 | `helpers/run.mjs` | `makeProject(registryUrl, opts)` — temp dir with `package.json` + `.guardrc` pointed at the mock; `guard(dir, args)` — spawns the binary, resolves `{code, stdout, stderr}` (optional 3rd arg: extra env) |
 | `globalSetup.mjs` | builds the binary once per suite run |
 
@@ -85,6 +86,21 @@ Two deliberate harness choices:
 | `pip-check.test.mjs` | 7 | pip repos without pip, against `MockPyPI`'s JSON API: pre-commit cooldown judges only the staged addition and `guard ignore cooldown:` clears it; `--json` (`unhashedWarnings`, `conflicting` + `ok`); MCP `check_dependencies` on a pip dir; a mixed package-lock + requirements.txt repo is checked as npm; `guard sbom` / `--spdx` purls + SHA-256; `--extra-index-url` / `--no-binary` refused with exit 2; `guard why` exits 2 |
 | `pip-install.test.mjs` | 5 | `guard install` through real pip + the PyPI index proxy against `MockPyPI` (skipped when `pip` isn't on PATH): the too-fresh version is hidden and pip picks the old wheel; `PIP_EXTRA_INDEX_URL` is stripped; an sdist-only project gets the `--allow-sdist` hint, and with the flag but no one to answer, the scan report + `guard approve` line and nothing recorded; `--no-binary` is refused with `--allow-sdist`; an uncontained approval is refused under `no-container-fallback: fail`; a typosquat name is hidden and `allow:` lets it through |
 | `pip-sdist.test.mjs` | 2 | the boxed sdist trial build, gated on docker AND pip: a clean in-tree-backend sdist needs `guard approve`, then trial-builds in the box and pip installs it into a `--target` dir (`.dist-info` present, approval bound to the sha256) — a newer 2.0.0 with `requires-python: >=3.99` is NOT picked, so the approval key, the trial build and pip's install are all 1.0.0; an `evil` one is convicted by the trace (`203.0.113.1:80`), its approval flips to `denied`, nothing installs. First run builds `depguard-box:4` (~15s here) |
+| `lockgraph.test.mjs` | 17 | `guard why` path lines over fixture lockfiles (pnpm v9 snapshots/peer suffixes/workspace importers, v6, v5 refused by name, yarn classic, Berry); pnpm script approval over a pre-laid `.pnpm` tree — offered vs `onlyBuiltDependencies`-blocked, a symlinked store dir never offered; npm containment — `..` key and symlinked package dir refused, plain + workspace keys offered, no `marker.txt` outside; ambiguous lockfiles fail closed in check / `--json` / install. Hardlink-store + approved-symlink box tests auto-skip without docker |
+| `unused.test.mjs` | 5 | `guard unused` text / `--json` / dir arg report exactly `unused-lib` (used ESM/CJS/subpath/scoped deps, `@types/*`, a config-referenced eslint plugin and code under `node_modules` never count); `flag: unused` adds the report to `guard check` text + `--json` and never changes exit code or `ok` |
+| `provenance.test.mjs` | 14 | `guard check --json` `provenance[].status` with real recorded npm attestation responses (bundle v0.1/v0.2/v0.3 → `verified`) served by `MockRegistry.attest()`; mutations → `invalid` + exit≠0 (forged SET, replayed tlog entry, moved `integratedTime`, tampered proof), `unlogged` + green under `on-check-error: fail` (no tlog entry, no inclusion proof, unknown mediaType); HTTP 500 → `degraded` (green under warn, red under fail); 404 → `none` |
+
+### Fixture-only suites (pnpm / yarn are not installed)
+
+`lockgraph`, `unused` and `provenance` never install anything.
+`helpers/fixtures.mjs` provides `copyFixture('<feature>/<name>')` (copies
+`fixtures/<feature>/<name>` to a temp dir), `writeTree` (lays out files —
+`node_modules` trees are built at runtime since the repo ignores them) and
+`shimPath(['pnpm'])`: a PATH whose first dir holds a no-op `pnpm`/`npm` that
+exits 0, so `guard install` runs its real gates + script-approval logic over
+the pre-laid tree. Each suite is gated by `merged('<feature>')`: skipped until
+the feature is listed in `MERGED` there; `QA_FEATURES=lockgraph,unused,provenance npm test`
+forces them on against a branch that has the code.
 
 ## Adding a test
 
