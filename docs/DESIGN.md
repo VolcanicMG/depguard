@@ -779,7 +779,12 @@ agents.
                                     entries stay OUT of the integrity gates
                                     rather than being claimed as verified;
                                     check spans all
-                                    three managers. As of v0.8.0 `guard install`
+                                    three managers. Two node lockfiles at once
+                                    FAIL CLOSED ("ambiguous lockfiles", in
+                                    install, ci and check — every ref): install
+                                    picks one by manager, the gates read another,
+                                    so a benign package-lock.json could vouch for
+                                    a poisoned pnpm-lock.yaml. As of v0.8.0 `guard install`
                                     PROXIES all three too (§11e); boxed script
                                     approval covers npm, pnpm and yarn classic
                                     (v1.4.0); yarn Berry is deferred.

@@ -12,6 +12,7 @@ import (
 
 	"depguard/internal/approvals"
 	"depguard/internal/config"
+	"depguard/internal/lockfile"
 	"depguard/internal/registry"
 	"depguard/internal/ui"
 	"depguard/internal/waivers"
@@ -106,6 +107,11 @@ func cmdInstall(npmCmd string, npmArgs []string) error {
 	// Detect the package manager from the lockfile so pnpm/yarn installs route
 	// through the SAME ephemeral proxy as npm (§5): all three are
 	// cooldown-filtered, and all but yarn Berry get boxed script approval (§7–§8).
+	// Two node lockfiles: the manager would install one while the gates vet
+	// another. Fail before anything resolves.
+	if err := lockfile.Ambiguous(dir); err != nil {
+		return err
+	}
 	mgr := detectManager(dir)
 	if mgr == "pip" {
 		return installPip(dir, cfg, npmCmd, npmArgs)

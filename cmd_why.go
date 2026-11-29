@@ -44,6 +44,9 @@ func cmdWhy(args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := lockfile.Ambiguous(dir); err != nil {
+		return err
+	}
 	mgr := detectManager(dir)
 	if mgr == "pip" {
 		fmt.Fprintln(os.Stderr, "guard why: not supported for requirements.txt (it records no dependency graph)")

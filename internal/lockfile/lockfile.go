@@ -6,6 +6,7 @@ package lockfile
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -108,8 +109,9 @@ func Installed(dir string) ([]Pkg, error) {
 }
 
 // lockfileNames is the search order for "which lockfile does this project use".
-// ponytail: first match wins, so a repo with a node lockfile AND requirements.txt
-// is checked as npm only; a per-ecosystem multi-lockfile scan is the upgrade.
+// Two NODE lockfiles fail closed (ErrAmbiguous). ponytail: a node lockfile AND
+// requirements.txt is checked as npm only; a per-ecosystem scan is the upgrade.
+// The first three entries must stay the node lockfiles (Ambiguous slices them).
 var lockfileNames = []string{"package-lock.json", "pnpm-lock.yaml", "yarn.lock", "requirements.txt"}
 
 // InstalledAt is Installed for a specific git ref: "" reads the WORKING TREE,
@@ -131,17 +133,54 @@ func InstalledAt(dir, ref string) (pkgs []Pkg, skipped int, err error) {
 			return nil, 0, rerr
 		}
 	}
+	var found []string
+	var first []byte
 	for _, name := range lockfileNames {
-		raw, found, rerr := readLockfile(dir, ref, name)
+		raw, ok, rerr := readLockfile(dir, ref, name)
 		if rerr != nil {
 			return nil, 0, rerr // a real failure — never mistake it for "no deps"
 		}
-		if !found {
+		if !ok {
 			continue
 		}
-		return parseNamed(name, raw)
+		if name == "requirements.txt" && len(found) > 0 {
+			break // a node lockfile wins over requirements.txt (see lockfileNames)
+		}
+		if found = append(found, name); len(found) == 1 {
+			first = raw
+		}
 	}
-	return nil, 0, os.ErrNotExist // no recognized lockfile — callers treat as "nothing to check"
+	switch len(found) {
+	case 0:
+		return nil, 0, os.ErrNotExist // no recognized lockfile — callers treat as "nothing to check"
+	case 1:
+		return parseNamed(found[0], first)
+	}
+	return nil, 0, ambiguous(found)
+}
+
+// ErrAmbiguous: more than one node lockfile. The install reads one (by the
+// manager's own detection) while the gates would read another, so a benign
+// package-lock.json beside a poisoned pnpm-lock.yaml would vet the wrong file.
+var ErrAmbiguous = errors.New("ambiguous lockfiles")
+
+func ambiguous(names []string) error {
+	return fmt.Errorf("%w: %s — keep exactly one (installs and every check must read the same file)", ErrAmbiguous, strings.Join(names, ", "))
+}
+
+// Ambiguous returns ErrAmbiguous (naming the files) when the working tree holds
+// more than one node lockfile, else nil. install/ci call it before resolving.
+func Ambiguous(dir string) error {
+	var found []string
+	for _, name := range lockfileNames[:3] { // the node lockfiles
+		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
+			found = append(found, name)
+		}
+	}
+	if len(found) > 1 {
+		return ambiguous(found)
+	}
+	return nil
 }
 
 // readLockfile reads one lockfile from the working tree (ref "") or from git.

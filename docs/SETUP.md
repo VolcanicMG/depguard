@@ -512,6 +512,7 @@ fire: `node demo/run.mjs` ([demo/README.md](../demo/README.md)).
 | Hook blocks an urgent push | `GUARD_SKIP=1 git push` (this push only; CI still enforces) |
 | `unknown key "…" (ignored)` warning | a misspelt `.guardrc` key — fix the spelling |
 | `ignore-scripts …: expected true or false` | a typo'd bool fails closed by design; correct the value |
+| `ambiguous lockfiles: package-lock.json, pnpm-lock.yaml` | more than one node lockfile: the manager would install one while every check vets another, so install, ci and check refuse. Delete the one you don't use (and see who added it) |
 | pnpm / yarn project | `guard install` proxies all three managers (auto-detected); boxed **script approval** covers npm, pnpm and yarn classic. Under yarn Berry scripts stay disabled. Root-project scripts aren't replayed under pnpm/yarn — run them with `pnpm run` / `yarn run` |
 | pnpm: "build scripts pnpm's policy does not allow" | guard only runs what pnpm would: list the package in `onlyBuiltDependencies` (`pnpm approve-builds`), then re-run `guard install` |
 | "has no integrity hash … re-review" every install | the lockfile entry (bundled / git / `file:` / tarball dep) has nothing to bind an approval to — guard fails closed: a yes runs it once and is not saved. Non-interactive runs skip it; vet it and run it by hand, or depend on a registry version. (`guard approve` ahead of an install still works: that unbound entry is pinned to the first tarball it meets.) |

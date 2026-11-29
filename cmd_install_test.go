@@ -2,10 +2,13 @@ package main
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"depguard/internal/config"
 	"depguard/internal/registry"
 	"depguard/internal/waivers"
 )
@@ -134,5 +137,23 @@ func TestReportWaiversCooldownHint(t *testing.T) {
 	if !strings.Contains(out, "A newer version (3.0.4) is in cooldown — prefer waiting for it.") ||
 		!strings.Contains(out, "guard ignore 'advisory:braces@3.0.3:GHSA-x'") || strings.Contains(out, "guard allow") {
 		t.Errorf("want wait line + waive command, no allow:\n%s", out)
+	}
+}
+
+// S4: a benign package-lock.json beside a poisoned pnpm-lock.yaml must not let
+// check vet one file while install reads the other — both fail closed.
+func TestAmbiguousLockfilesFailClosed(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "package-lock.json"), []byte(`{"lockfileVersion":3,"packages":{"node_modules/ok":{"version":"1.0.0","integrity":"sha512-A"}}}`), 0o644)
+	os.WriteFile(filepath.Join(dir, "pnpm-lock.yaml"), []byte("lockfileVersion: '9.0'\n\npackages:\n  evil@6.6.6:\n    resolution: {tarball: https://evil.example/e.tgz}\n"), 0o644)
+	if _, err := gatherCheck(dir, config.Config{}, true); err == nil || !strings.Contains(err.Error(), "ambiguous lockfiles") {
+		t.Errorf("check: err = %v, want ambiguous lockfiles", err)
+	}
+	t.Chdir(dir)
+	if err := cmdInstall("install", nil); err == nil || !strings.Contains(err.Error(), "ambiguous lockfiles") {
+		t.Errorf("install: err = %v, want ambiguous lockfiles before anything resolves", err)
+	}
+	if err := cmdInstall("ci", nil); err == nil || !strings.Contains(err.Error(), "ambiguous lockfiles") {
+		t.Errorf("ci: err = %v", err)
 	}
 }

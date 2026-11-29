@@ -1,6 +1,7 @@
 package lockfile
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -590,5 +591,36 @@ func TestEcosystemOfUnion(t *testing.T) {
 	b := []Pkg{{Name: "y", Version: "2", Ecosystem: "pypi"}}
 	if u := Union(a, b); len(u) != 2 || Ecosystem(u) != "pypi" {
 		t.Errorf("Union = %+v", u)
+	}
+}
+
+// S4: two node lockfiles fail closed in the working tree AND in a git ref,
+// naming both; node + requirements.txt is not ambiguous.
+func TestInstalledAtAmbiguousNodeLockfiles(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "package-lock.json"), []byte(`{"lockfileVersion":3,"packages":{"node_modules/ok":{"version":"1.0.0","integrity":"sha512-A"}}}`), 0o644)
+	os.WriteFile(filepath.Join(dir, "pnpm-lock.yaml"), []byte("lockfileVersion: '9.0'\n\npackages:\n  evil@6.6.6:\n    resolution: {integrity: sha512-E}\n"), 0o644)
+	_, _, err := InstalledAt(dir, "")
+	if !errors.Is(err, ErrAmbiguous) || !strings.Contains(err.Error(), "package-lock.json, pnpm-lock.yaml") {
+		t.Errorf("working tree: err = %v, want ErrAmbiguous naming both", err)
+	}
+	if err := Ambiguous(dir); !errors.Is(err, ErrAmbiguous) {
+		t.Errorf("Ambiguous = %v", err)
+	}
+
+	if exec.Command("git", "-C", dir, "init", "-q").Run() == nil && exec.Command("git", "-C", dir, "add", ".").Run() == nil {
+		if _, _, err := InstalledAt(dir, ":"); !errors.Is(err, ErrAmbiguous) {
+			t.Errorf("index: err = %v, want ErrAmbiguous", err)
+		}
+	}
+
+	mixed := t.TempDir()
+	os.WriteFile(filepath.Join(mixed, "package-lock.json"), []byte(`{"lockfileVersion":3,"packages":{"node_modules/ok":{"version":"1.0.0"}}}`), 0o644)
+	os.WriteFile(filepath.Join(mixed, "requirements.txt"), []byte("requests==2.31.0\n"), 0o644)
+	if pkgs, _, err := InstalledAt(mixed, ""); err != nil || len(pkgs) != 1 || pkgs[0].Name != "ok" {
+		t.Errorf("node + requirements.txt: %v %v (want the npm set)", pkgs, err)
+	}
+	if err := Ambiguous(mixed); err != nil {
+		t.Errorf("node + requirements.txt flagged ambiguous: %v", err)
 	}
 }
