@@ -420,26 +420,7 @@ func checkProvenance(snap snapshot, cfg config.Config, quiet bool) error {
 		}
 	}
 	client := &http.Client{Timeout: 30 * time.Second}
-	verified, invalid, degraded := 0, 0, 0
-	for _, r := range attestation.Check(client, cfg.Registry, apkgs, cfg.Internal, progressPrinter("provenance", quiet)) {
-		switch r.Status {
-		case attestation.StatusVerified:
-			verified++
-			if !quiet {
-				fmt.Printf("guard: %s provenance %s@%s ← %s\n", ui.OK(), r.Name, r.Version, r.Source)
-			}
-		case attestation.StatusInvalid:
-			invalid++
-			fmt.Fprintf(os.Stderr, "guard: %s provenance INVALID for %s@%s — %s\n", ui.Bad(), r.Name, r.Version, r.Reason)
-		case attestation.StatusDegraded:
-			degraded++
-			if !quiet {
-				// Fail-open: a fetch/parse that couldn't complete is NOT a tamper
-				// signal and never gates — but say so, don't read it as "none".
-				fmt.Fprintf(os.Stderr, "guard: %s provenance check degraded for %s@%s — %s\n", ui.Warn(), r.Name, r.Version, r.Reason)
-			}
-		}
-	}
+	verified, invalid, degraded := reportProvenance(attestation.Check(client, cfg.Registry, apkgs, cfg.Internal, progressPrinter("provenance", quiet)), quiet, os.Stdout, os.Stderr)
 	if !quiet && verified > 0 {
 		fmt.Printf("guard: %d package(s) with verified build provenance %s\n", verified, ui.OK())
 	}
@@ -450,6 +431,37 @@ func checkProvenance(snap snapshot, cfg config.Config, quiet bool) error {
 		return cfg.Degrade("provenance check", fmt.Errorf("%d package(s) could not be verified", degraded))
 	}
 	return nil
+}
+
+// reportProvenance prints one line per attestation result and counts the
+// verdicts that matter to the gate. UNLOGGED (signature verified, no
+// transparency-log evidence) is shown as a warning but never counted: it
+// neither gates nor degrades, and must never read as VERIFIED.
+func reportProvenance(results []attestation.Result, quiet bool, out, errw io.Writer) (verified, invalid, degraded int) {
+	for _, r := range results {
+		switch r.Status {
+		case attestation.StatusVerified:
+			verified++
+			if !quiet {
+				fmt.Fprintf(out, "guard: %s provenance %s@%s ← %s\n", ui.OK(), r.Name, r.Version, r.Source)
+			}
+		case attestation.StatusUnlogged:
+			if !quiet {
+				fmt.Fprintf(errw, "guard: %s provenance unlogged for %s@%s — %s\n", ui.Warn(), r.Name, r.Version, printable(r.Note))
+			}
+		case attestation.StatusInvalid:
+			invalid++
+			fmt.Fprintf(errw, "guard: %s provenance INVALID for %s@%s — %s\n", ui.Bad(), r.Name, r.Version, r.Reason)
+		case attestation.StatusDegraded:
+			degraded++
+			if !quiet {
+				// Fail-open: a fetch/parse that couldn't complete is NOT a tamper
+				// signal and never gates — but say so, don't read it as "none".
+				fmt.Fprintf(errw, "guard: %s provenance check degraded for %s@%s — %s\n", ui.Warn(), r.Name, r.Version, r.Reason)
+			}
+		}
+	}
+	return verified, invalid, degraded
 }
 
 // checkAdvisories queries OSV for every installed version and fails when any

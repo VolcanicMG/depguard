@@ -1160,6 +1160,12 @@ Named here so they are choices, not oversights:
 - **The pre-push snapshot follows the first parseable lockfile per ref.** A push
   whose commits change package manager mid-history is scanned per ref, not per
   commit.
+- **A hostile repo picks its own yarn/pnpm binary.** `.yarnrc.yml` `yarnPath:` and
+  corepack's `packageManager` field are repo-controlled, so `guard install` in such a
+  repo runs a manager binary the repo chose, on the host, outside the box. depguard
+  boxes lifecycle scripts, not the package manager itself; review those two fields
+  in an untrusted repo before installing. Scripts are disabled via
+  `--ignore-scripts` / `YARN_ENABLE_SCRIPTS=false` either way.
 
 ## 12. Open items
 
