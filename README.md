@@ -242,7 +242,7 @@ Code input box), otherwise a terminal. CI always keeps the strict block.
 
 | Layer | Stops |
 |---|---|
-| Build-provenance attestation | a published Sigstore/SLSA attestation that fails to verify (DSSE signature, Fulcio cert chain, tarball-digest binding, or a signer identity that doesn't belong to the GitHub source repo it claims) — i.e. a tampered or impersonated provenance claim. Non-GitHub sources report *not bound*, not tampered (`flag: [provenance]`) |
+| Build-provenance attestation | a published Sigstore/SLSA attestation that fails to verify (DSSE signature, Fulcio cert chain, tarball-digest binding, or a signer identity that doesn't belong to the GitHub source repo it claims), or whose Rekor transparency-log entry or CT timestamp (SCT) is forged, replayed from another artifact, or logged outside the cert's validity window — i.e. a tampered or impersonated provenance claim. Non-GitHub sources report *not bound*, not tampered (`flag: [provenance]`) |
 | Maintainer-change | publisher changes / long-dormancy republishes on installed versions — the account-takeover fingerprint |
 
 **Which lockfile gets checked.** Not the working tree — what git is about to act
@@ -445,9 +445,13 @@ others leave.
   signing identity belongs to the source repo the statement claims**, then reports
   the attested source repo. Identity binding covers **GitHub-sourced** provenance;
   attestations from other forges are reported as **not bound** (never "verified",
-  and never flagged as tampering either). It does **not** yet verify Rekor transparency-log
-  inclusion, the SCT, or rotate trust roots via TUF — a green result is a high bar,
-  not the full Sigstore guarantee.
+  and never flagged as tampering either). It also verifies the
+  **Rekor** transparency-log entry offline from the bundle (SET, inclusion proof +
+  checkpoint, entry bound to this exact signature + cert, cert valid at the logged
+  time) and the cert's embedded **SCT**, against an embedded, pinned Sigstore trust
+  root. A bundle with no tlog entry gets the pre-Rekor checks, with a note. It does
+  **not** contact Rekor (no split-view detection) or rotate the trust root via TUF — a
+  green result is a high bar, not the full Sigstore guarantee.
 - The MCP server returns scan/check results wrapped as **untrusted data**; an agent
   must still be told (as the banner says) not to follow instructions embedded in a
   package's files.
@@ -468,8 +472,8 @@ Directional, not commitments — depguard is **npm-first** today. On the radar:
   — extend it to the pnpm/yarn lockgraphs.
 - **Richer tracing.** A kernel-level **eBPF / Falco**-style probe to complement `strace`
   inside the box.
-- **Deeper provenance.** Verify **Rekor** transparency-log inclusion, the SCT, and **TUF**
-  trust-root rotation — closing the gap to the full Sigstore guarantee.
+- **Deeper provenance.** **TUF** trust-root rotation (Rekor inclusion + SCT landed
+  in 1.4.0) — closing the gap to the full Sigstore guarantee.
 - **Unused-dependency detection.** Surface declared deps that nothing actually
   imports — dead weight and needless attack surface — so they can be pruned
   (a `guard unused` report / a non-blocking `guard check` signal).

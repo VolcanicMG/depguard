@@ -1,24 +1,33 @@
 package attestation
 
 import (
+	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
-// The pinned PEM must parse into a usable root + intermediate at init.
-func TestPinnedRootsParse(t *testing.T) {
-	if rootPool == nil || interPool == nil {
-		t.Fatal("pools are nil")
+// The embedded trust root must parse and still carry the production Fulcio
+// root that the pre-trust-root build pinned (sha256 3BA7B6CC…80C1).
+func TestTrustRootCarriesFulcioRoot(t *testing.T) {
+	tr, err := trustRoot()
+	if err != nil {
+		t.Fatal(err)
 	}
-	// A non-empty subject list is the cheapest proof the root parsed.
-	if len(rootPool.Subjects()) == 0 { //nolint:staticcheck // Subjects() is fine for a test assertion
-		t.Error("root pool is empty — pinned root failed to parse")
+	for _, ca := range tr.CAs {
+		for _, c := range ca.Certs {
+			if h := sha256.Sum256(c.Raw); strings.HasPrefix(strings.ToUpper(hex.EncodeToString(h[:])), "3BA7B6CC") {
+				return
+			}
+		}
 	}
+	t.Fatal("Fulcio root 3BA7B6CC… missing from the embedded trust root")
 }
 
 // PAE encoding must match the DSSE spec's worked example exactly.

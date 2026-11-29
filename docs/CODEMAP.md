@@ -23,6 +23,7 @@ Companion to [DESIGN.md](DESIGN.md) (the *why*) and [README.md](../README.md) (t
  │                               one file per command: init (+ detectManager), clean, prewarm, scan, why, sbom
  ├── cmd_waivers.go              approve / ignore / allow / secret-add (+ validWaiverID)
  ├── cmd_status.go / cmd_config.go   `guard status` rows, `guard config`
+ ├── provenance_cli.go          `guard status` trust-root row (embedded Sigstore root age) + provenance clean paths (none: no cache)
  ├── util.go                     shared helpers: stdinIsTTY, promptYN, truncate, tail, progressPrinter
  ├── *_test.go                   tests sit next to the file they exercise; shared fixtures in helpers_test.go
  ├── mcp.go                      `guard mcp`: stdio JSON-RPC MCP server (zero-dep)
@@ -49,7 +50,9 @@ Companion to [DESIGN.md](DESIGN.md) (the *why*) and [README.md](../README.md) (t
  │                               ScanSdist (root-stripped walk + build facts)
  │   ├── typosquat/typosquat.go  name-level filter: Damerau-1 + homoglyph
  │   ├── provenance/provenance.go npm ECDSA dist.signature verification (stdlib)
- │   ├── attestation/attestation.go npm build-provenance: Sigstore/SLSA DSSE + Fulcio chain + digest bind (flag:)
+ │   ├── attestation/attestation.go npm build-provenance: Sigstore/SLSA DSSE + Rekor + Fulcio chain + digest bind (flag:)
+ │   │   └── testdata/          recorded npm attestation responses, one per bundle version (v0.1/0.2/0.3)
+ │   ├── sigstore/              embedded pinned trusted_root.json + offline Rekor checks (SET, RFC 6962 proof, checkpoint, body binding) + embedded-SCT check
  │   ├── maintainer/maintainer.go publisher-change / account-takeover detection
  │   ├── freshness/freshness.go  cooldown re-check on lockfile versions + LatestSafe (pin target)
  │   ├── secrets/secrets.go      secret-file gate: Find = git staged/tracked;
@@ -280,7 +283,7 @@ the shared history.
 | New MCP tool | `mcp.go` `toolDefs()` + `callTool()` — keep the untrusted-data banner |
 | Signature/keyring behavior | `provenance/provenance.go`; wired in `proxy.go` `rewrite()` |
 | Maintainer-change heuristic | `maintainer/maintainer.go` `changesFor()` |
-| Build-provenance verification | `attestation/attestation.go` — `verifyOne` (DSSE + Fulcio chain) then `bindStatement` (digest bind + signer↔source repo via `githubRepoPath`); gated by `flag: provenance`, wired in `gates.go` `checkProvenance` |
+| Build-provenance verification | `attestation/attestation.go` — `verifyOne` (DSSE, then `sigstore.VerifyTlog` for the Rekor entry, then Fulcio chain at the logged time) then `bindStatement` (digest bind + signer↔source repo via `githubRepoPath`); gated by `flag: provenance`, wired in `gates.go` `checkProvenance` |
 | License-policy gate | `license/license.go` (SPDX deny/allow); wired in `gates.go` `checkLicenses` |
 | SBOM output (CycloneDX / SPDX) | `sbom/sbom.go`; `cmd_sbom.go` `cmdSbom` |
 | `guard why` dependency graph | `lockfile/graph.go` (`BuildGraph` / `Paths`); `cmd_why.go` `cmdWhy` |

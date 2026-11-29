@@ -998,8 +998,35 @@ Five capabilities added in one pass:
      response = DEGRADED — "verification couldn't complete", surfaced (in the
      check summary + --json Result.Reason) but NEVER gating. Splitting the two
      stops a transient or hostile failure from masquerading as "no attestation".
-     LIMITS (documented, like §6 provenance candor): no Rekor inclusion / SCT /
-     TUF root rotation yet — a high bar, not the full Sigstore guarantee.
+     REKOR (internal/sigstore, v1.4.0) — offline, from the bundle only:
+       keys     embedded pinned trusted_root.json (Fulcio CAs + Rekor + CT
+                keys, each with validFor); logID recomputed = sha256(Rekor key)
+       binding  the tlog body (dsse/0.0.1, intoto/0.0.2) must record THIS
+                payload hash + signature + leaf cert → a genuine entry for
+                another artifact can't be replayed onto this one
+       SET      log signature over canonical {body,integratedTime,logID,
+                logIndex} → authenticates WHEN the signature was logged
+       proof    RFC 6962 audit path rebuilds rootHash; the checkpoint (signed
+                note) must be signed by the log over that same size + root
+       time     NotBefore <= integratedTime <= NotAfter, and the cert chain is
+                verified AT integratedTime against CAs valid then (replaces
+                "trust the leaf's own NotBefore")
+       SCT      the leaf's embedded SCT, when from a pinned CT log, must be
+                that log's signature over the precert (TBS minus the SCT
+                extension + issuer key hash) → Fulcio logged the cert publicly
+     Status rule (never turns a green repo red on a check it can't finish):
+       proven mismatch (bad SET / proof / checkpoint / SCT, replayed
+         body, out-of-window time)                    → INVALID
+       SET valid, no inclusion proof (bundle v0.1)    → VERIFIED + note
+       no tlog entry / log not pinned / body kind or
+         hash we don't parse / no SET (time unauth.)  → pre-Rekor checks, note
+       no SCT / SCT from an unpinned CT log           → VERIFIED + note
+     LIMITS (documented, like §6 provenance candor): no TUF —
+     the trust root rotates by hand (SETUP "Rotating the Sigstore trust
+     root"). Stripping tlogEntries downgrades a bundle to the pre-Rekor checks
+     rather than failing it (by design, above). Inclusion is checked against
+     the bundle's own checkpoint; nothing contacts Rekor, so a split-view log
+     isn't caught. A high bar, not the full Sigstore guarantee.
 
  SBOM (internal/sbom, guard sbom [--spdx])
    → emits CycloneDX 1.5 (default) or SPDX 2.3 JSON straight from the lockfile,
@@ -1123,5 +1150,6 @@ Named here so they are choices, not oversights:
 3. How shared verdicts are distributed/trusted (community feed vs local-only).
 4. ~~Exact provenance method~~ — **partially resolved (v0.8.0, §11e)**: npm
    build-provenance (Sigstore/SLSA) attestations are fetched and verified
-   (DSSE + Fulcio chain + digest binding). Rekor inclusion / SCT / TUF root
-   rotation remain future work.
+   (DSSE + Fulcio chain + digest binding), and since v1.4.0 their Rekor entry
+   (SET, inclusion proof + checkpoint, body binding, time window) and the
+   leaf's embedded SCT, offline. TUF root rotation remains future work.
