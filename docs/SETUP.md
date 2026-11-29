@@ -309,8 +309,8 @@ Tips:
 - **Rotating the Sigstore trust root.** `provenance` checks against an embedded
   `internal/sigstore/trusted_root.json` (no TUF). `guard status` shows its
   `trust-root` row (fetch date, age, sha256). If Sigstore rotates a Fulcio CA or
-  Rekor key, verified packages start falling back to the pre-Rekor checks (with
-  a note) or failing the chain. To fix it, replace the file with the current
+  Rekor key, verified packages start reporting **unlogged** (with a note) or
+  failing the chain. To fix it, replace the file with the current
   `targets/trusted_root.json` from `github.com/sigstore/root-signing`, bump
   `RootFetched` in `internal/sigstore/trustroot.go`, run `go test ./...`
   (the recorded bundles must still verify) and rebuild.

@@ -126,19 +126,19 @@ func TestParseTrustedRootFailsClosed(t *testing.T) {
 
 // An unknown body kind is "can't bind" (fall back), not a mismatch.
 func TestBindBodyUnknownKind(t *testing.T) {
-	known, err := bindBody("hashedrekord", "0.0.1", []byte(`{}`), Artifact{})
+	known, err := bindBody([]byte(`{"kind":"hashedrekord","apiVersion":"0.0.1"}`), Artifact{})
 	if known || err != nil {
 		t.Errorf("unknown kind: known=%v err=%v, want false/nil", known, err)
 	}
-	if _, err := bindBody("dsse", "0.0.1", []byte(`{"spec":{}}`), Artifact{}); err == nil || !strings.Contains(err.Error(), "malformed") {
+	if _, err := bindBody([]byte(`{"kind":"dsse","apiVersion":"0.0.1","spec":{}}`), Artifact{}); err == nil || !strings.Contains(err.Error(), "malformed") {
 		t.Errorf("malformed dsse body: err=%v, want malformed mismatch", err)
 	}
 }
 
 // A payload hash algorithm we don't compute is "can't bind", not a mismatch.
 func TestBindBodyOtherHashAlgo(t *testing.T) {
-	body := `{"spec":{"payloadHash":{"algorithm":"sha384","value":"ab"},"signatures":[{"signature":"","verifier":""}]}}`
-	if known, err := bindBody("dsse", "0.0.1", []byte(body), Artifact{}); known || err != nil {
+	body := `{"kind":"dsse","apiVersion":"0.0.1","spec":{"payloadHash":{"algorithm":"sha384","value":"ab"},"signatures":[{"signature":"","verifier":""}]}}`
+	if known, err := bindBody([]byte(body), Artifact{}); known || err != nil {
 		t.Errorf("sha384 payload hash: known=%v err=%v, want false/nil", known, err)
 	}
 }

@@ -28,10 +28,11 @@
 //
 // and then surface the attested source repo + builder identity.
 //
-// Rekor steps never turn a green result red unless they PROVE a mismatch: a
-// bundle with no tlog entry, an entry from a log we don't pin, or a body kind
-// we don't parse falls back to the pre-Rekor checks (time = the cert's own
-// NotBefore) and says so in Result.Note.
+// Rekor steps only say INVALID when they PROVE a mismatch. Missing evidence
+// (no tlog entry, a v0.2+ bundle without its inclusion proof, an unknown
+// bundle version, a log or body kind we don't pin/parse, no SET) makes an
+// otherwise-good result UNLOGGED: never VERIFIED, never gating, never DEGRADED,
+// so stripping the log can't fake a green and can't turn a repo red.
 //
 // HONEST LIMITS: no TUF — the
 // trust root (Fulcio + Rekor keys) is the embedded internal/sigstore
@@ -42,6 +43,7 @@ package attestation
 
 import (
 	"crypto/x509"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -75,7 +77,22 @@ const (
 	// isn't silently read as "no attestation". Fails OPEN: never gates, but is
 	// surfaced so the human knows a check didn't run.
 	StatusDegraded Status = "degraded"
+	// StatusUnlogged: the signature, chain and bindings verified, but there is
+	// no transparency-log evidence for it (no tlog entry, a v0.2+ bundle without
+	// an inclusion proof, an unknown bundle version, a log or body kind we don't
+	// pin/parse, no SET). Informational: never gates, never counts as Degraded,
+	// never shown as Verified (contract Amendment 1, R1).
+	StatusUnlogged Status = "unlogged"
 )
+
+// fulcioGitHubIssuer is the OIDC issuer of GitHub Actions-minted Fulcio certs.
+const fulcioGitHubIssuer = "https://token.actions.githubusercontent.com"
+
+// skew bounds how far in the future a logged time may be (clock drift).
+const skew = 10 * time.Minute
+
+// now is the clock for the future-time check; a var so tests can pin it.
+var now = time.Now
 
 // Result is the provenance outcome for one installed package.
 type Result struct {
@@ -98,6 +115,7 @@ type rawCert struct {
 	RawBytes string `json:"rawBytes"` // base64 DER
 }
 type bundle struct {
+	MediaType            string `json:"mediaType"`
 	VerificationMaterial struct {
 		Certificate          rawCert `json:"certificate"`
 		X509CertificateChain struct {
@@ -167,8 +185,9 @@ type Pkg struct {
 
 func verifyOne(client *http.Client, reg string, p Pkg) Result {
 	r := Result{Name: p.Name, Version: p.Version, Status: StatusNone}
-	url := reg + "/-/npm/v1/attestations/" + p.Name + "@" + p.Version
-	resp, err := client.Get(url)
+	// Escape: a lockfile name like "@x/../../.." must not walk the URL path.
+	endpoint := reg + "/-/npm/v1/attestations/" + url.PathEscape(p.Name) + "@" + url.PathEscape(p.Version)
+	resp, err := client.Get(endpoint)
 	if err != nil {
 		return degraded(r, "attestation fetch failed: "+err.Error()) // transient/hostile, not "none"
 	}
@@ -223,17 +242,23 @@ func verifyOne(client *http.Client, reg string, p Pkg) Result {
 	if err != nil {
 		return degraded(r, "embedded trust root unusable: "+err.Error())
 	}
-	tl, err := trust.VerifyTlog(b.VerificationMaterial.TlogEntries, sigstore.Artifact{Payload: payload, Sig: sig, CertDER: leaf.Raw})
+	version, known := bundleVersion(b.MediaType)
+	tl, err := trust.VerifyTlog(b.VerificationMaterial.TlogEntries, sigstore.Artifact{Payload: payload, Sig: sig, CertDER: leaf.Raw}, version >= 2)
 	if err != nil {
 		return invalid(r, err.Error())
 	}
+	if !known {
+		tl.Logged, tl.Note = false, fmt.Sprintf("unknown bundle mediaType %q", b.MediaType)
+	}
 	// 3. The cert must have been valid when the log saw it. Without an
-	// authenticated time we fall back to trusting the cert's own NotBefore.
+	// authenticated time we fall back to the cert's own NotBefore (UNLOGGED).
 	at := tl.Time
 	if at.IsZero() {
 		at = leaf.NotBefore
 	} else if at.Before(leaf.NotBefore) || at.After(leaf.NotAfter) {
 		return invalid(r, fmt.Sprintf("logged at %s, outside the signing cert's validity window", at.UTC().Format(time.RFC3339)))
+	} else if at.After(now().Add(skew)) {
+		return invalid(r, fmt.Sprintf("logged at %s, in the future", at.UTC().Format(time.RFC3339)))
 	}
 	// 4. Verify the cert chains to a pinned Fulcio CA valid at that time.
 	issuer, err := verifyChain(trust, leaf, chain, at)
@@ -250,12 +275,15 @@ func verifyOne(client *http.Client, reg string, p Pkg) Result {
 		return invalid(r, "in-toto statement unparseable")
 	}
 	// 5-6. Bind the statement to the artifact AND the signer to the claimed source.
-	st, reason := bindStatement(stmt, p.Integrity, builderIdentity(leaf))
+	st, reason := bindStatement(stmt, p.Integrity, builderIdentity(leaf), fulcioIssuer(leaf))
 	if st == StatusInvalid {
 		return invalid(r, reason)
 	}
 	r.Status, r.Reason = st, reason
 	if st == StatusVerified {
+		if !tl.Logged {
+			r.Status = StatusUnlogged
+		}
 		r.Note = tl.Note
 		if !sctOK {
 			r.Note += "; " + sctNote
@@ -280,7 +308,10 @@ func verifyOne(client *http.Client, reg string, p Pkg) Result {
 // reason — "we couldn't bind this", NOT "this is tampered". Calling a
 // legitimate GitLab-built package INVALID would block commits on a false
 // tamper signal, so that case fails OPEN like the layer's other degradations.
-func bindStatement(stmt inTotoStatement, integrity, identity string) (Status, string) {
+//
+// A GitHub SAN only binds when the cert's Fulcio OIDC issuer is GitHub Actions:
+// a github.com URI minted by any other issuer is not GitHub's word (INVALID).
+func bindStatement(stmt inTotoStatement, integrity, identity, issuer string) (Status, string) {
 	if err := bindDigest(stmt, integrity); err != nil {
 		return StatusInvalid, err.Error()
 	}
@@ -291,7 +322,44 @@ func bindStatement(stmt inTotoStatement, integrity, identity string) (Status, st
 	if signer := githubRepoPath(identity); signer != claimed {
 		return StatusInvalid, fmt.Sprintf("signer %q does not match claimed source repo %q", identity, claimed)
 	}
+	if issuer != fulcioGitHubIssuer {
+		return StatusInvalid, fmt.Sprintf("cert OIDC issuer %q is not GitHub Actions", issuer)
+	}
 	return StatusVerified, ""
+}
+
+// Fulcio OIDC issuer extensions: v2 (DER UTF8String) and the legacy v1 (raw bytes).
+var oidIssuerV2, oidIssuerV1 = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 1, 8}, asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 1, 1}
+
+// fulcioIssuer returns the OIDC issuer Fulcio recorded in the cert, or "".
+func fulcioIssuer(leaf *x509.Certificate) string {
+	v1 := ""
+	for _, e := range leaf.Extensions {
+		switch {
+		case e.Id.Equal(oidIssuerV2):
+			var s string
+			if _, err := asn1.UnmarshalWithParams(e.Value, &s, "utf8"); err == nil {
+				return s
+			}
+		case e.Id.Equal(oidIssuerV1):
+			v1 = string(e.Value)
+		}
+	}
+	return v1
+}
+
+// bundleVersion maps a Sigstore bundle mediaType to its minor version (1 = v0.1,
+// 2 = v0.2, 3 = v0.3+); known=false for anything else.
+func bundleVersion(mediaType string) (int, bool) {
+	switch {
+	case mediaType == "application/vnd.dev.sigstore.bundle+json;version=0.1":
+		return 1, true
+	case mediaType == "application/vnd.dev.sigstore.bundle+json;version=0.2":
+		return 2, true
+	case strings.HasPrefix(mediaType, "application/vnd.dev.sigstore.bundle.v0.3"):
+		return 3, true
+	}
+	return 0, false
 }
 
 // githubRepoPath reduces a GitHub URL or identity to "owner/repo" (lowercased),
@@ -424,7 +492,7 @@ func verifyChain(trust *sigstore.TrustedRoot, leaf *x509.Certificate, bundleChai
 		Roots:         roots,
 		Intermediates: inter,
 		CurrentTime:   at,
-		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning, x509.ExtKeyUsageAny},
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning},
 	})
 	if err != nil {
 		return nil, err

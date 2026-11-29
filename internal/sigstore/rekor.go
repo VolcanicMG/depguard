@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -49,16 +50,19 @@ type Artifact struct {
 	CertDER []byte // leaf certificate DER
 }
 
-// Outcome is what a tlog check established. A zero Time means the integrated
-// time is NOT authenticated (fall back to the cert's own window).
+// Outcome is what a tlog check established. Logged = the full Rekor
+// evidence passed on ONE entry: binding + SET (+ inclusion proof when the
+// bundle version carries one). Time is the SET-authenticated integrated
+// time (zero when there was no valid SET).
 type Outcome struct {
-	Time time.Time
-	Note string
+	Logged bool
+	Time   time.Time
+	Note   string
 }
 
 // ErrMismatch wraps every proven failure: a signature, proof or binding that
 // was checked and is wrong. Anything else VerifyTlog reports is "couldn't
-// check" — the caller falls back, it doesn't accuse.
+// check" (Logged=false), never an accusation.
 var ErrMismatch = errors.New("transparency log mismatch")
 
 func mismatch(format string, a ...any) error {
@@ -68,17 +72,18 @@ func mismatch(format string, a ...any) error {
 // VerifyTlog checks a bundle's tlog entries against the trust root, offline:
 //
 //  1. pick the first entry whose logId is a pinned Rekor key (sha256 of it)
-//  2. the entry body must bind to a (payload hash, signature, cert) — no replay
+//  2. the entry body (its own kind/apiVersion, not the bundle's label) must
+//     bind to this (payload hash, signature, cert) — no replay
 //  3. the SET (inclusionPromise) must be the log's signature over the canonical
 //     {body, integratedTime, logID, logIndex}; it authenticates integratedTime
 //  4. the RFC 6962 inclusion proof must rebuild the root hash, and the
 //     checkpoint (a signed note) must be signed by the log over that root
 //
-// err (wrapping ErrMismatch) = proven tampering → the caller says INVALID.
-// err == nil with a zero Outcome.Time = nothing to authenticate the time with
-// (no entries, unknown log, unknown body kind, no SET) → the caller falls back
-// to today's behaviour; Outcome.Note says why.
-func (tr *TrustedRoot) VerifyTlog(entries []TlogEntry, a Artifact) (Outcome, error) {
+// requireProof is set for bundle versions that always carry a proof (v0.2+).
+// err (wrapping ErrMismatch) = proven tampering → INVALID. err == nil with
+// Logged=false = no usable evidence (no entry, unknown log, unknown body kind,
+// no SET, or a required proof missing) → UNLOGGED; Note says why.
+func (tr *TrustedRoot) VerifyTlog(entries []TlogEntry, a Artifact, requireProof bool) (Outcome, error) {
 	if len(entries) == 0 {
 		return Outcome{Note: "no transparency-log entry in bundle"}, nil
 	}
@@ -101,20 +106,16 @@ func (tr *TrustedRoot) VerifyTlog(entries []TlogEntry, a Artifact) (Outcome, err
 	if err != nil {
 		return Outcome{}, mismatch("tlog body not base64")
 	}
-	known, err := bindBody(e.KindVersion.Kind, e.KindVersion.Version, body, a)
+	known, err := bindBody(body, a)
 	if err != nil {
 		return Outcome{}, err
 	}
 	if !known {
-		return Outcome{Note: fmt.Sprintf("tlog entry kind %s/%s not supported — not bound", e.KindVersion.Kind, e.KindVersion.Version)}, nil
+		return Outcome{Note: "tlog entry body kind not supported, not bound"}, nil
 	}
 
-	hasSET := e.InclusionPromise != nil && e.InclusionPromise.SignedEntryTimestamp != ""
-	if !hasSET && e.InclusionProof == nil {
-		return Outcome{Note: "tlog entry carries neither a SET nor an inclusion proof"}, nil
-	}
 	var out Outcome
-	var notes []string
+	hasSET := e.InclusionPromise != nil && e.InclusionPromise.SignedEntryTimestamp != ""
 	if hasSET {
 		t, err := verifySET(*e, log)
 		if err != nil {
@@ -124,26 +125,30 @@ func (tr *TrustedRoot) VerifyTlog(entries []TlogEntry, a Artifact) (Outcome, err
 			return Outcome{}, mismatch("integrated time %s outside the log key's validity", t.UTC().Format(time.RFC3339))
 		}
 		out.Time = t
-		notes = append(notes, "rekor SET verified")
-	} else {
-		notes = append(notes, "no SET, integrated time unauthenticated")
 	}
 	if e.InclusionProof != nil {
 		if err := verifyInclusion(*e, body, log); err != nil {
 			return Outcome{}, err
 		}
-		notes = append(notes, "inclusion proof + checkpoint verified")
-	} else {
-		notes = append(notes, "no inclusion proof (SET only)")
 	}
-	out.Note = strings.Join(notes, ", ") + " (log index " + e.LogIndex + ")"
+	idx := " (log index " + e.LogIndex + ")"
+	switch {
+	case !hasSET:
+		out.Note = "no SET, integrated time unauthenticated" + idx
+	case e.InclusionProof == nil && requireProof:
+		out.Note = "bundle version carries an inclusion proof, but this one has none" + idx
+	case e.InclusionProof == nil:
+		out.Logged, out.Note = true, "rekor SET verified, no inclusion proof (SET-only bundle)"+idx
+	default:
+		out.Logged, out.Note = true, "rekor SET + inclusion proof + checkpoint verified"+idx
+	}
 	return out, nil
 }
 
 // verifySET checks the Signed Entry Timestamp and returns the time it signs.
 func verifySET(e TlogEntry, log *Log) (time.Time, error) {
-	it, err1 := strconv.ParseInt(e.IntegratedTime, 10, 64)
-	idx, err2 := strconv.ParseInt(e.LogIndex, 10, 64)
+	it, err1 := parseUint(e.IntegratedTime)
+	idx, err2 := parseUint(e.LogIndex)
 	if err1 != nil || err2 != nil {
 		return time.Time{}, mismatch("tlog integratedTime/logIndex not integers")
 	}
@@ -157,18 +162,27 @@ func verifySET(e TlogEntry, log *Log) (time.Time, error) {
 		IntegratedTime int64  `json:"integratedTime"`
 		LogID          string `json:"logID"`
 		LogIndex       int64  `json:"logIndex"`
-	}{e.CanonicalizedBody, it, hex.EncodeToString(log.ID[:]), idx})
+	}{e.CanonicalizedBody, int64(it), hex.EncodeToString(log.ID[:]), int64(idx)})
 	if !VerifySig(log.Key, msg, sig) {
 		return time.Time{}, mismatch("SET signature does not verify against the Rekor key")
 	}
-	return time.Unix(it, 0), nil
+	return time.Unix(int64(it), 0), nil
+}
+
+// parseUint is a strict decimal: no sign, no leading zero, fits int64 — so
+// one bundle string has exactly one canonical number.
+func parseUint(s string) (uint64, error) {
+	if s == "" || s[0] == '+' || s[0] == '-' || (len(s) > 1 && s[0] == '0') {
+		return 0, fmt.Errorf("not a canonical integer: %q", s)
+	}
+	return strconv.ParseUint(s, 10, 63)
 }
 
 // verifyInclusion checks the RFC 6962 audit path and the signed checkpoint.
 func verifyInclusion(e TlogEntry, body []byte, log *Log) error {
 	p := e.InclusionProof
-	idx, err1 := strconv.ParseUint(p.LogIndex, 10, 64)
-	size, err2 := strconv.ParseUint(p.TreeSize, 10, 64)
+	idx, err1 := parseUint(p.LogIndex)
+	size, err2 := parseUint(p.TreeSize)
 	root, err3 := base64.StdEncoding.DecodeString(p.RootHash)
 	if err1 != nil || err2 != nil || err3 != nil {
 		return mismatch("inclusion proof fields malformed")
@@ -252,7 +266,12 @@ func verifyCheckpoint(note string, log *Log) (uint64, []byte, error) {
 	if len(lines) < 4 {
 		return 0, nil, mismatch("checkpoint body too short")
 	}
-	size, err := strconv.ParseUint(lines[1], 10, 64)
+	// Origin is "<log host> - <tree id>"; it must name the pinned log.
+	host, _, _ := strings.Cut(lines[0], " ")
+	if u, err := url.Parse(log.BaseURL); err != nil || u.Host == "" || host != u.Host {
+		return 0, nil, mismatch("checkpoint origin %q is not the log %q", lines[0], log.BaseURL)
+	}
+	size, err := parseUint(lines[1])
 	root, err2 := base64.StdEncoding.DecodeString(lines[2])
 	if err != nil || err2 != nil {
 		return 0, nil, mismatch("checkpoint size/root malformed")
@@ -264,7 +283,8 @@ func verifyCheckpoint(note string, log *Log) (uint64, []byte, error) {
 		}
 		_, b64, ok := strings.Cut(rest, " ")
 		raw, err := base64.StdEncoding.DecodeString(b64)
-		if !ok || err != nil || len(raw) <= 4 {
+		// Key hint = logID[:4]; signatures from other keys are ignored.
+		if !ok || err != nil || len(raw) <= 4 || !bytes.Equal(raw[:4], log.ID[:4]) {
 			continue
 		}
 		if VerifySig(log.Key, []byte(text), raw[4:]) {
@@ -309,10 +329,17 @@ type intotoBody struct {
 
 // bindBody checks the entry body is about this artifact. known=false means a
 // body kind (or hash) we don't parse — not an accusation.
-func bindBody(kind, version string, body []byte, a Artifact) (known bool, err error) {
+func bindBody(body []byte, a Artifact) (known bool, err error) {
+	var head struct {
+		Kind       string `json:"kind"`
+		APIVersion string `json:"apiVersion"`
+	}
+	if json.Unmarshal(body, &head) != nil {
+		return true, mismatch("tlog body is not JSON")
+	}
 	var ph hashValue
 	var sigB64, certB64 string
-	switch kind + "/" + version {
+	switch head.Kind + "/" + head.APIVersion {
 	case "dsse/0.0.1":
 		var b dsseBody
 		if json.Unmarshal(body, &b) != nil || len(b.Spec.Signatures) == 0 {

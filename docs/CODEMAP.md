@@ -283,7 +283,7 @@ the shared history.
 | New MCP tool | `mcp.go` `toolDefs()` + `callTool()` — keep the untrusted-data banner |
 | Signature/keyring behavior | `provenance/provenance.go`; wired in `proxy.go` `rewrite()` |
 | Maintainer-change heuristic | `maintainer/maintainer.go` `changesFor()` |
-| Build-provenance verification | `attestation/attestation.go` — `verifyOne` (DSSE, then `sigstore.VerifyTlog` for the Rekor entry, then Fulcio chain at the logged time) then `bindStatement` (digest bind + signer↔source repo via `githubRepoPath`); gated by `flag: provenance`, wired in `gates.go` `checkProvenance` |
+| Build-provenance verification | `attestation/attestation.go` — `verifyOne` (DSSE, then `sigstore.VerifyTlog` for the Rekor entry (no evidence → `StatusUnlogged`), then Fulcio chain at the logged time + `VerifySCT`) then `bindStatement` (digest bind + signer↔source repo via `githubRepoPath`); gated by `flag: provenance`, wired in `gates.go` `checkProvenance` |
 | License-policy gate | `license/license.go` (SPDX deny/allow); wired in `gates.go` `checkLicenses` |
 | SBOM output (CycloneDX / SPDX) | `sbom/sbom.go`; `cmd_sbom.go` `cmdSbom` |
 | `guard why` dependency graph | `lockfile/graph.go` (`BuildGraph` / `Paths`); `cmd_why.go` `cmdWhy` |

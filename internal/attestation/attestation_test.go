@@ -112,7 +112,7 @@ func TestBindStatement(t *testing.T) {
 		{"no source claimed fails open", "", san, StatusNone},
 	}
 	for _, c := range cases {
-		got, reason := bindStatement(stmt(c.source), sri, c.identity)
+		got, reason := bindStatement(stmt(c.source), sri, c.identity, fulcioGitHubIssuer)
 		if got != c.want {
 			t.Errorf("%s: status = %q (%s), want %q", c.name, got, reason, c.want)
 		}
@@ -121,8 +121,14 @@ func TestBindStatement(t *testing.T) {
 		}
 	}
 	// A digest mismatch still outranks everything — that is the tamper case.
-	if got, _ := bindStatement(stmt("https://github.com/acme/widget"), "sha512-"+base64.StdEncoding.EncodeToString(sha512.New().Sum(nil)), san); got != StatusInvalid {
+	if got, _ := bindStatement(stmt("https://github.com/acme/widget"), "sha512-"+base64.StdEncoding.EncodeToString(sha512.New().Sum(nil)), san, fulcioGitHubIssuer); got != StatusInvalid {
 		t.Errorf("digest mismatch status = %q, want %q", got, StatusInvalid)
+	}
+	// R6: a github.com SAN only binds when GitHub Actions' OIDC issuer minted it.
+	for _, iss := range []string{"", "https://accounts.google.com", "https://token.actions.githubusercontent.com.evil.io"} {
+		if got, reason := bindStatement(stmt("https://github.com/acme/widget"), sri, san, iss); got != StatusInvalid || !strings.Contains(reason, "issuer") {
+			t.Errorf("issuer %q: status = %q (%s), want invalid naming the issuer", iss, got, reason)
+		}
 	}
 }
 

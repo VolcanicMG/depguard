@@ -1006,27 +1006,41 @@ Five capabilities added in one pass:
                 another artifact can't be replayed onto this one
        SET      log signature over canonical {body,integratedTime,logID,
                 logIndex} → authenticates WHEN the signature was logged
-       proof    RFC 6962 audit path rebuilds rootHash; the checkpoint (signed
-                note) must be signed by the log over that same size + root
+       proof    RFC 6962 audit path rebuilds rootHash (fully consumed, strict
+                integers); the checkpoint (signed note) must name the pinned
+                log as origin and be signed by its key (hint = logID[:4]) over
+                that same size + root
        time     NotBefore <= integratedTime <= NotAfter, and the cert chain is
                 verified AT integratedTime against CAs valid then (replaces
-                "trust the leaf's own NotBefore")
+                "trust the leaf's own NotBefore"); a time beyond now + 10m
+                clock skew is INVALID
+       cert     leaf EKU must be codeSigning (no ExtKeyUsageAny); a github.com
+                SAN only binds when the Fulcio OIDC issuer ext is GitHub
+                Actions (token.actions.githubusercontent.com)
        SCT      the leaf's embedded SCT, when from a pinned CT log, must be
                 that log's signature over the precert (TBS minus the SCT
                 extension + issuer key hash) → Fulcio logged the cert publicly
-     Status rule (never turns a green repo red on a check it can't finish):
+     Status rule (contract Amendment 1). VERIFIED needs binding + SET (+ the
+     proof when the bundle version carries one) + time, all on ONE entry:
        proven mismatch (bad SET / proof / checkpoint / SCT, replayed
-         body, out-of-window time)                    → INVALID
-       SET valid, no inclusion proof (bundle v0.1)    → VERIFIED + note
-       no tlog entry / log not pinned / body kind or
-         hash we don't parse / no SET (time unauth.)  → pre-Rekor checks, note
+         body, out-of-window or future time, wrong EKU
+         or OIDC issuer)                              → INVALID   (gates)
+       bundle v0.1, SET valid, no proof               → VERIFIED + note
+       bundle v0.2+ with SET + proof + checkpoint     → VERIFIED
+       no tlog entry / v0.2+ without its proof /
+         unknown bundle mediaType / log not pinned /
+         body kind or hash we don't parse / no SET    → UNLOGGED + note
        no SCT / SCT from an unpinned CT log           → VERIFIED + note
+     UNLOGGED = signature, chain and bindings fine, but no transparency-log
+     evidence. Informational: never gates, never counts as DEGRADED (so
+     on-check-error: fail repos stay green), never shown as VERIFIED — so
+     stripping the log from a bundle can't fake a green.
      LIMITS (documented, like §6 provenance candor): no TUF —
      the trust root rotates by hand (SETUP "Rotating the Sigstore trust
-     root"). Stripping tlogEntries downgrades a bundle to the pre-Rekor checks
-     rather than failing it (by design, above). Inclusion is checked against
-     the bundle's own checkpoint; nothing contacts Rekor, so a split-view log
-     isn't caught. A high bar, not the full Sigstore guarantee.
+     root"). Inclusion is checked against the bundle's own checkpoint; there
+     is no consistency proof or witness and nothing contacts Rekor, so a
+     split-view log isn't caught offline. A high bar, not the full Sigstore
+     guarantee.
 
  SBOM (internal/sbom, guard sbom [--spdx])
    → emits CycloneDX 1.5 (default) or SPDX 2.3 JSON straight from the lockfile,
