@@ -39,7 +39,10 @@ func handleScripts(dir, manager string, cfg config.Config, appr *approvals.File)
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
 	var allowBuild func(string) bool
 	if manager == "pnpm" {
-		allowBuild = pnpmBuildPolicy(dir)
+		var problem string
+		if allowBuild, problem = pnpmBuildPolicy(dir); problem != "" {
+			fmt.Fprintf(os.Stderr, "guard: %s — no dependency build scripts will run (guard only narrows what pnpm would build).\n", problem)
+		}
 	}
 
 	interactive := stdinIsTTY()
@@ -397,28 +400,52 @@ var pnpmVersion = func(dir string) string {
 //     → only those names;
 //   - no list: pnpm ≥10 builds nothing by default, pnpm <10 builds everything;
 //     an unknown version is treated as ≥10 (the narrower reading);
-//   - neverBuiltDependencies always wins.
+//   - neverBuiltDependencies / ignoredBuiltDependencies always win.
 //
-// ponytail: dangerouslyAllowAllBuilds / onlyBuiltDependenciesFile aren't read,
-// which can only make depguard run FEWER scripts than pnpm would.
-func pnpmBuildPolicy(dir string) func(name string) bool {
+// Build config it can't read or doesn't understand (unparseable package.json,
+// a list that isn't a plain string list, onlyBuiltDependenciesFile, allowBuilds)
+// yields problem != "" and an allow that runs NOTHING. dangerouslyAllowAllBuilds
+// is not honored, which can only make depguard run fewer scripts than pnpm.
+func pnpmBuildPolicy(dir string) (allow func(name string) bool, problem string) {
+	none := func(string) bool { return false }
 	var pkg struct {
 		PackageManager string `json:"packageManager"`
 		Pnpm           struct {
-			Only  *[]string `json:"onlyBuiltDependencies"`
-			Never []string  `json:"neverBuiltDependencies"`
+			Only    *[]string `json:"onlyBuiltDependencies"`
+			Never   []string  `json:"neverBuiltDependencies"`
+			Ignored []string  `json:"ignoredBuiltDependencies"`
+			File    *string   `json:"onlyBuiltDependenciesFile"`
+			Allow   any       `json:"allowBuilds"`
 		} `json:"pnpm"`
 	}
 	if b, err := os.ReadFile(filepath.Join(dir, "package.json")); err == nil {
-		_ = json.Unmarshal(b, &pkg)
-	}
-	only, never := pkg.Pnpm.Only, pkg.Pnpm.Never
-	if ws, err := os.ReadFile(filepath.Join(dir, "pnpm-workspace.yaml")); err == nil {
-		if l, ok := yamlTopList(ws, "onlyBuiltDependencies"); ok {
-			only = &l
+		if err := json.Unmarshal(b, &pkg); err != nil {
+			return none, "package.json pnpm build config unreadable (" + err.Error() + ")"
 		}
-		if l, ok := yamlTopList(ws, "neverBuiltDependencies"); ok {
-			never = append(never, l...)
+	}
+	if pkg.Pnpm.File != nil || pkg.Pnpm.Allow != nil {
+		return none, "package.json uses onlyBuiltDependenciesFile/allowBuilds, which guard doesn't read"
+	}
+	only, never := pkg.Pnpm.Only, append(pkg.Pnpm.Never, pkg.Pnpm.Ignored...)
+	if ws, err := os.ReadFile(filepath.Join(dir, "pnpm-workspace.yaml")); err == nil {
+		for _, key := range []string{"onlyBuiltDependenciesFile", "allowBuilds"} {
+			if _, present, _ := yamlTopList(ws, key); present {
+				return none, "pnpm-workspace.yaml uses " + key + ", which guard doesn't read"
+			}
+		}
+		for _, key := range []string{"onlyBuiltDependencies", "neverBuiltDependencies", "ignoredBuiltDependencies"} {
+			l, present, understood := yamlTopList(ws, key)
+			if present && !understood {
+				return none, "pnpm-workspace.yaml " + key + " is not a plain string list guard can read"
+			}
+			if !present {
+				continue
+			}
+			if key == "onlyBuiltDependencies" {
+				only = &l
+			} else {
+				never = append(never, l...)
+			}
 		}
 	}
 	all := false
@@ -436,23 +463,34 @@ func pnpmBuildPolicy(dir string) func(name string) bool {
 			return false
 		}
 		return all || (only != nil && slices.Contains(*only, name))
-	}
+	}, ""
 }
 
 // yamlTopList reads a top-level YAML string list, block (`key:\n  - a`) or
-// flow (`key: [a, 'b']`). ok is false when the key is absent.
-func yamlTopList(raw []byte, key string) (list []string, ok bool) {
+// single-line flow (`key: [a, 'b']`). present: the key exists; understood:
+// every line under it was a plain list item (anything else — a map, a nested
+// value, an unterminated flow list — means guard can't vouch for it).
+func yamlTopList(raw []byte, key string) (list []string, present, understood bool) {
 	in := false
+	understood = true
 	for _, ln := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
 		if rest, found := strings.CutPrefix(ln, key+":"); found {
-			ok, in = true, true
-			if rest = strings.TrimSpace(rest); strings.HasPrefix(rest, "[") {
+			present, in = true, true
+			rest = strings.TrimSpace(rest)
+			if j := strings.Index(rest, " #"); j >= 0 {
+				rest = strings.TrimSpace(rest[:j])
+			}
+			switch {
+			case rest == "":
+			case strings.HasPrefix(rest, "[") && strings.HasSuffix(rest, "]"):
 				for _, v := range strings.Split(strings.Trim(rest, "[]"), ",") {
 					if v = strings.Trim(strings.TrimSpace(v), `'"`); v != "" {
 						list = append(list, v)
 					}
 				}
 				in = false
+			default:
+				understood, in = false, false
 			}
 			continue
 		}
@@ -467,11 +505,14 @@ func yamlTopList(raw []byte, key string) (list []string, ok bool) {
 			in = false // next top-level key
 			continue
 		}
-		if v, isItem := strings.CutPrefix(t, "- "); isItem {
-			list = append(list, strings.Trim(strings.TrimSpace(v), `'"`))
+		v, isItem := strings.CutPrefix(t, "- ")
+		if !isItem || strings.ContainsAny(v, ":{[") {
+			understood = false
+			continue
 		}
+		list = append(list, strings.Trim(strings.TrimSpace(v), `'"`))
 	}
-	return list, ok
+	return list, present, understood
 }
 
 // wrapIndent hard-wraps s every width bytes (runes kept whole), continuing each

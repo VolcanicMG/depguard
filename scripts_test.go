@@ -332,6 +332,8 @@ func TestPnpmBuildPolicy(t *testing.T) {
 		{"PATH pnpm 8 builds all", `{}`, "", "8.15.0", map[string]bool{"a": true}},
 		{"unknown version → narrow", `{}`, "", "", map[string]bool{"a": false}},
 		{"never wins", `{"pnpm":{"neverBuiltDependencies":["a"]}}`, "", "9.0.0", map[string]bool{"a": false, "b": true}},
+		{"ignored wins", `{"pnpm":{"onlyBuiltDependencies":["a","b"],"ignoredBuiltDependencies":["b"]}}`, "", "9.0.0", map[string]bool{"a": true, "b": false}},
+		{"workspace ignored", `{}`, "onlyBuiltDependencies:\n  - a\nignoredBuiltDependencies:\n  - a\n", "9.0.0", map[string]bool{"a": false}},
 	}
 	for _, c := range cases {
 		dir := t.TempDir()
@@ -340,7 +342,7 @@ func TestPnpmBuildPolicy(t *testing.T) {
 			os.WriteFile(filepath.Join(dir, "pnpm-workspace.yaml"), []byte(c.workspace), 0o644)
 		}
 		pnpmVersion = func(string) string { return c.pathVer }
-		allow := pnpmBuildPolicy(dir)
+		allow, _ := pnpmBuildPolicy(dir)
 		for name, want := range c.want {
 			if got := allow(name); got != want {
 				t.Errorf("%s: allow(%q) = %v, want %v", c.name, name, got, want)
@@ -447,5 +449,49 @@ func TestHandleScriptsRefusesControlInKey(t *testing.T) {
 	_, stderr := captureStd(t, func() { _ = handleScripts(dir, "npm", config.Config{}, appr) })
 	if strings.Contains(stderr, "\x1b") || !strings.Contains(stderr, "carries control characters") {
 		t.Errorf("control byte in key not refused:\n%q", stderr)
+	}
+}
+
+// P3: build config guard can't read or understand runs NOTHING (and says so),
+// whatever pnpm version — depguard may only narrow.
+func TestPnpmBuildPolicyUnreadableRunsNothing(t *testing.T) {
+	orig := pnpmVersion
+	defer func() { pnpmVersion = orig }()
+	pnpmVersion = func(string) string { return "9.0.0" } // would otherwise build all
+	for name, files := range map[string]map[string]string{
+		"bad package.json":    {"package.json": `{"pnpm":`},
+		"wrong type":          {"package.json": `{"pnpm":{"onlyBuiltDependencies":"a"}}`},
+		"list file":           {"package.json": `{"pnpm":{"onlyBuiltDependenciesFile":"allow.json"}}`},
+		"allowBuilds":         {"package.json": `{}`, "pnpm-workspace.yaml": "allowBuilds:\n  a: true\n"},
+		"workspace map":       {"package.json": `{}`, "pnpm-workspace.yaml": "onlyBuiltDependencies:\n  a: true\n"},
+		"workspace scalar":    {"package.json": `{}`, "pnpm-workspace.yaml": "onlyBuiltDependencies: a\n"},
+		"unterminated flow":   {"package.json": `{}`, "pnpm-workspace.yaml": "onlyBuiltDependencies: [a,\n  b]\n"},
+		"workspace list file": {"package.json": `{}`, "pnpm-workspace.yaml": "onlyBuiltDependenciesFile: x.json\n"},
+	} {
+		dir := t.TempDir()
+		for f, body := range files {
+			os.WriteFile(filepath.Join(dir, f), []byte(body), 0o644)
+		}
+		allow, problem := pnpmBuildPolicy(dir)
+		if problem == "" || allow("a") {
+			t.Errorf("%s: problem=%q allow(a)=%v; want a problem and nothing allowed", name, problem, allow("a"))
+		}
+	}
+}
+
+// P3 end to end: unreadable build config → said so, and the approved package
+// is not run.
+func TestHandleScriptsPnpmUnreadablePolicy(t *testing.T) {
+	t.Setenv("PATH", "")
+	dir := pnpmScriptProject(t, "{integrity: sha512-E}", `{"pnpm":{"onlyBuiltDependenciesFile":"x.json"}}`)
+	appr, _ := approvals.Load(dir)
+	appr.Set("esb@1.0.0", approvals.ApprovedUncontained, "", "sha512-E")
+	_, stderr := captureStd(t, func() {
+		if err := handleScripts(dir, "pnpm", config.Config{}, appr); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if !strings.Contains(stderr, "no dependency build scripts will run") || !strings.Contains(stderr, "pnpm's policy does not allow") {
+		t.Errorf("unreadable policy not reported/applied:\n%s", stderr)
 	}
 }
