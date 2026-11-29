@@ -13,38 +13,50 @@
 // own supply chain). We verify, in order:
 //
 //  1. the DSSE signature over the in-toto payload, against the bundle's leaf cert
-//  2. that the leaf cert chains to the PINNED Sigstore Fulcio root (below)
-//  3. that the statement's subject digest equals the installed tarball's hash
+//  2. the Rekor tlog entry (internal/sigstore), offline from the bundle: it must
+//     record THIS payload + signature + cert (no replayed entry), its SET must
+//     be signed by a pinned Rekor key, and its inclusion proof + checkpoint
+//     must verify when present
+//  3. that the log's integrated time falls inside the leaf cert's validity
+//  4. that the leaf cert chains to a pinned Fulcio CA valid at that time, and
+//     its embedded SCT (when from a pinned CT log) verifies
+//  5. that the statement's subject digest equals the installed tarball's hash
 //     (binds the attestation to the artifact we actually have)
-//  4. that the leaf cert's identity (SAN URI) belongs to the SOURCE REPO the
+//  6. that the leaf cert's identity (SAN URI) belongs to the SOURCE REPO the
 //     statement claims — without this, any Fulcio-issued identity could
 //     self-attest provenance naming someone else's repo and verify green
 //
 // and then surface the attested source repo + builder identity.
 //
-// HONEST LIMITS (documented like internal/provenance's candor): this does NOT
-// verify Rekor transparency-log inclusion, the signed certificate timestamp
-// (SCT), or manage trust roots via TUF. A green result here means "a well-formed
-// SLSA attestation, signed by a cert chaining to Fulcio, binds this exact
-// tarball to the reported source" — a high bar, but not the full Sigstore
-// guarantee. The pinned root is the production Fulcio GA root + intermediate
-// (sha256 root fingerprint 3BA7B6CC…80C1); rotate them if Sigstore does.
+// Rekor steps only say INVALID when they PROVE a mismatch. Missing evidence
+// (no tlog entry, a v0.2+ bundle without its inclusion proof, an unknown
+// bundle version, a log or body kind we don't pin/parse, no SET) makes an
+// otherwise-good result UNLOGGED: never VERIFIED, never gating, never DEGRADED,
+// so stripping the log can't fake a green and can't turn a repo red.
+//
+// HONEST LIMITS: no TUF — the
+// trust root (Fulcio + Rekor keys) is the embedded internal/sigstore
+// trusted_root.json, rotated by hand if Sigstore rotates. Inclusion is checked
+// against the checkpoint IN the bundle; nothing contacts Rekor, so a log that
+// shows different checkpoints to different clients (split view) isn't caught.
 package attestation
 
 import (
-	"crypto/ecdsa"
-	"crypto/sha256"
-	"crypto/sha512"
 	"crypto/x509"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
+
+	"depguard/internal/sigstore"
 )
 
 // Status is the verdict for one package's provenance attestation.
@@ -66,7 +78,22 @@ const (
 	// isn't silently read as "no attestation". Fails OPEN: never gates, but is
 	// surfaced so the human knows a check didn't run.
 	StatusDegraded Status = "degraded"
+	// StatusUnlogged: the signature, chain and bindings verified, but there is
+	// no transparency-log evidence for it (no tlog entry, a v0.2+ bundle without
+	// an inclusion proof, an unknown bundle version, a log or body kind we don't
+	// pin/parse, no SET). Informational: never gates, never counts as Degraded,
+	// never shown as Verified (contract Amendment 1, R1).
+	StatusUnlogged Status = "unlogged"
 )
+
+// fulcioGitHubIssuer is the OIDC issuer of GitHub Actions-minted Fulcio certs.
+const fulcioGitHubIssuer = "https://token.actions.githubusercontent.com"
+
+// skew bounds how far in the future a logged time may be (clock drift).
+const skew = 10 * time.Minute
+
+// now is the clock for the future-time check; a var so tests can pin it.
+var now = time.Now
 
 // Result is the provenance outcome for one installed package.
 type Result struct {
@@ -76,90 +103,12 @@ type Result struct {
 	Source  string `json:"source,omitempty"`  // attested source repo, when verified
 	Builder string `json:"builder,omitempty"` // attesting CI identity (cert SAN), when verified
 	Reason  string `json:"reason,omitempty"`  // why it's invalid/degraded, when StatusInvalid/StatusDegraded
+	Note    string `json:"note,omitempty"`    // what the transparency-log check did/couldn't do, when verified
 }
 
-// pinnedRoots is the production Sigstore Fulcio root + intermediate, embedded so
-// chain verification needs no network and can't be redirected. See the package
-// doc for provenance + rotation note.
-const pinnedRoots = `-----BEGIN CERTIFICATE-----
-MIIB9zCCAXygAwIBAgIUALZNAPFdxHPwjeDloDwyYChAO/4wCgYIKoZIzj0EAwMw
-KjEVMBMGA1UEChMMc2lnc3RvcmUuZGV2MREwDwYDVQQDEwhzaWdzdG9yZTAeFw0y
-MTEwMDcxMzU2NTlaFw0zMTEwMDUxMzU2NThaMCoxFTATBgNVBAoTDHNpZ3N0b3Jl
-LmRldjERMA8GA1UEAxMIc2lnc3RvcmUwdjAQBgcqhkjOPQIBBgUrgQQAIgNiAAT7
-XeFT4rb3PQGwS4IajtLk3/OlnpgangaBclYpsYBr5i+4ynB07ceb3LP0OIOZdxex
-X69c5iVuyJRQ+Hz05yi+UF3uBWAlHpiS5sh0+H2GHE7SXrk1EC5m1Tr19L9gg92j
-YzBhMA4GA1UdDwEB/wQEAwIBBjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBRY
-wB5fkUWlZql6zJChkyLQKsXF+jAfBgNVHSMEGDAWgBRYwB5fkUWlZql6zJChkyLQ
-KsXF+jAKBggqhkjOPQQDAwNpADBmAjEAj1nHeXZp+13NWBNa+EDsDP8G1WWg1tCM
-WP/WHPqpaVo0jhsweNFZgSs0eE7wYI4qAjEA2WB9ot98sIkoF3vZYdd3/VtWB5b9
-TNMea7Ix/stJ5TfcLLeABLE4BNJOsQ4vnBHJ
------END CERTIFICATE-----
------BEGIN CERTIFICATE-----
-MIICGjCCAaGgAwIBAgIUALnViVfnU0brJasmRkHrn/UnfaQwCgYIKoZIzj0EAwMw
-KjEVMBMGA1UEChMMc2lnc3RvcmUuZGV2MREwDwYDVQQDEwhzaWdzdG9yZTAeFw0y
-MjA0MTMyMDA2MTVaFw0zMTEwMDUxMzU2NThaMDcxFTATBgNVBAoTDHNpZ3N0b3Jl
-LmRldjEeMBwGA1UEAxMVc2lnc3RvcmUtaW50ZXJtZWRpYXRlMHYwEAYHKoZIzj0C
-AQYFK4EEACIDYgAE8RVS/ysH+NOvuDZyPIZtilgUF9NlarYpAd9HP1vBBH1U5CV7
-7LSS7s0ZiH4nE7Hv7ptS6LvvR/STk798LVgMzLlJ4HeIfF3tHSaexLcYpSASr1kS
-0N/RgBJz/9jWCiXno3sweTAOBgNVHQ8BAf8EBAMCAQYwEwYDVR0lBAwwCgYIKwYB
-BQUHAwMwEgYDVR0TAQH/BAgwBgEB/wIBADAdBgNVHQ4EFgQU39Ppz1YkEZb5qNjp
-KFWixi4YZD8wHwYDVR0jBBgwFoAUWMAeX5FFpWapesyQoZMi0CrFxfowCgYIKoZI
-zj0EAwMDZwAwZAIwPCsQK4DYiZYDPIaDi5HFKnfxXx6ASSVmERfsynYBiX2X6SJR
-nZU84/9DZdnFvvxmAjBOt6QpBlc4J/0DxvkTCqpclvziL6BCCPnjdlIB3Pu3BxsP
-mygUY7Ii2zbdCdliiow=
------END CERTIFICATE-----`
-
-// rootPool / interPool are built once from pinnedRoots: the self-signed root
-// goes in roots, the intermediate in intermediates (so a bundle that ships only
-// the leaf still chains).
-var rootPool, interPool = buildPools()
-
-func buildPools() (*x509.CertPool, *x509.CertPool) {
-	roots, inters := x509.NewCertPool(), x509.NewCertPool()
-	rest := []byte(pinnedRoots)
-	for {
-		var block []byte
-		block, rest = nextPEM(rest)
-		if block == nil {
-			break
-		}
-		c, err := x509.ParseCertificate(block)
-		if err != nil {
-			continue
-		}
-		if c.Subject.CommonName == "sigstore-intermediate" {
-			inters.AddCert(c)
-		} else {
-			roots.AddCert(c)
-		}
-	}
-	return roots, inters
-}
-
-// nextPEM is a tiny zero-dep PEM scanner: returns the DER bytes of the next
-// CERTIFICATE block and the remaining input. Avoids importing encoding/pem only
-// to keep the surface minimal — but encoding/pem is stdlib, so this is purely
-// stylistic and could be swapped. (Kept explicit for clarity.)
-func nextPEM(in []byte) (der []byte, rest []byte) {
-	const begin, end = "-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----"
-	s := string(in)
-	bi := strings.Index(s, begin)
-	if bi < 0 {
-		return nil, nil
-	}
-	ei := strings.Index(s[bi:], end)
-	if ei < 0 {
-		return nil, nil
-	}
-	body := s[bi+len(begin) : bi+ei]
-	body = strings.ReplaceAll(body, "\n", "")
-	body = strings.ReplaceAll(body, "\r", "")
-	b, err := base64.StdEncoding.DecodeString(strings.TrimSpace(body))
-	if err != nil {
-		return nil, nil
-	}
-	return b, in[bi+ei+len(end):]
-}
+// trustRoot is the Sigstore trust material (Fulcio CAs + Rekor keys) — the
+// embedded pinned trusted_root.json. A var so tests can swap in a synthetic root.
+var trustRoot = sigstore.Embedded
 
 // ── bundle / statement shapes ────────────────────────────────────────────────
 
@@ -167,11 +116,13 @@ type rawCert struct {
 	RawBytes string `json:"rawBytes"` // base64 DER
 }
 type bundle struct {
+	MediaType            string `json:"mediaType"`
 	VerificationMaterial struct {
 		Certificate          rawCert `json:"certificate"`
 		X509CertificateChain struct {
 			Certificates []rawCert `json:"certificates"`
 		} `json:"x509CertificateChain"`
+		TlogEntries []sigstore.TlogEntry `json:"tlogEntries"`
 	} `json:"verificationMaterial"`
 	DSSEEnvelope struct {
 		Payload     string `json:"payload"`     // base64 in-toto statement
@@ -235,8 +186,9 @@ type Pkg struct {
 
 func verifyOne(client *http.Client, reg string, p Pkg) Result {
 	r := Result{Name: p.Name, Version: p.Version, Status: StatusNone}
-	url := reg + "/-/npm/v1/attestations/" + p.Name + "@" + p.Version
-	resp, err := client.Get(url)
+	// Escape: a lockfile name like "@x/../../.." must not walk the URL path.
+	endpoint := reg + "/-/npm/v1/attestations/" + url.PathEscape(p.Name) + "@" + url.PathEscape(p.Version)
+	resp, err := client.Get(endpoint)
 	if err != nil {
 		return degraded(r, "attestation fetch failed: "+err.Error()) // transient/hostile, not "none"
 	}
@@ -265,12 +217,12 @@ func verifyOne(client *http.Client, reg string, p Pkg) Result {
 	}
 	b := att.Bundle
 
-	// 1. Parse the leaf certificate.
+	// Parse the leaf certificate.
 	leaf, chain, err := parseCerts(b)
 	if err != nil {
 		return invalid(r, "certificate: "+err.Error())
 	}
-	// 2. Verify the DSSE signature over the payload with the leaf's key.
+	// 1. Verify the DSSE signature over the payload with the leaf's key.
 	payload, err := base64.StdEncoding.DecodeString(b.DSSEEnvelope.Payload)
 	if err != nil {
 		return invalid(r, "payload not base64")
@@ -285,26 +237,68 @@ func verifyOne(client *http.Client, reg string, p Pkg) Result {
 	if err := verifyDSSE(leaf, b.DSSEEnvelope.PayloadType, payload, sig); err != nil {
 		return invalid(r, "DSSE signature: "+err.Error())
 	}
-	// 3. Verify the cert chains to the pinned Fulcio root.
-	if err := verifyChain(leaf, chain); err != nil {
+	// 2. Rekor: the tlog entry must bind to THIS envelope + cert, and its SET
+	// authenticates when the signature was logged.
+	trust, err := trustRoot()
+	if err != nil {
+		return degraded(r, "embedded trust root unusable: "+err.Error())
+	}
+	version, known := bundleVersion(b.MediaType)
+	tl, err := trust.VerifyTlog(b.VerificationMaterial.TlogEntries, sigstore.Artifact{Payload: payload, Sig: sig, CertDER: leaf.Raw}, version >= 2)
+	if errors.Is(err, sigstore.ErrMalformed) {
+		return degraded(r, err.Error()) // couldn't decode it: not a proven mismatch
+	}
+	if err != nil {
+		return invalid(r, err.Error())
+	}
+	if !known {
+		tl.Logged, tl.Note = false, fmt.Sprintf("unknown bundle mediaType %q", b.MediaType)
+	}
+	// 3. The cert must have been valid when the log saw it. Without an
+	// authenticated time we fall back to the cert's own NotBefore (UNLOGGED).
+	at := tl.Time
+	if at.IsZero() {
+		at = leaf.NotBefore
+	} else if at.Before(leaf.NotBefore) || at.After(leaf.NotAfter) {
+		return invalid(r, fmt.Sprintf("logged at %s, outside the signing cert's validity window", at.UTC().Format(time.RFC3339)))
+	} else if at.After(now().Add(skew)) {
+		return invalid(r, fmt.Sprintf("logged at %s, in the future", at.UTC().Format(time.RFC3339)))
+	}
+	// 4. Verify the cert chains to a pinned Fulcio CA valid at that time.
+	issuer, err := verifyChain(trust, leaf, chain, at)
+	if err != nil {
 		return invalid(r, "cert chain: "+err.Error())
+	}
+	// The cert must carry a pinned CT log's SCT, when it carries any we can check.
+	sctOK, sctNote, err := trust.VerifySCT(leaf, issuer)
+	if err != nil {
+		return invalid(r, err.Error())
 	}
 	var stmt inTotoStatement
 	if json.Unmarshal(payload, &stmt) != nil {
 		return invalid(r, "in-toto statement unparseable")
 	}
-	// 4-5. Bind the statement to the artifact AND the signer to the claimed source.
-	st, reason := bindStatement(stmt, p.Integrity, builderIdentity(leaf))
+	// 5-6. Bind the statement to the artifact AND the signer to the claimed source.
+	st, reason := bindStatement(stmt, p.Integrity, builderIdentity(leaf), fulcioIssuer(leaf))
 	if st == StatusInvalid {
 		return invalid(r, reason)
 	}
 	r.Status, r.Reason = st, reason
+	if st == StatusVerified {
+		if !tl.Logged {
+			r.Status = StatusUnlogged
+		}
+		r.Note = tl.Note
+		if !sctOK {
+			r.Note += "; " + sctNote
+		}
+	}
 	r.Source = sourceRepo(stmt)
 	r.Builder = builderIdentity(leaf)
 	return r
 }
 
-// bindStatement is verification steps 4-5, split out so the decision is
+// bindStatement is verification steps 5-6, split out so the decision is
 // testable without manufacturing a Fulcio-chaining certificate:
 //
 //   - the statement's subject digest must equal the installed tarball's hash
@@ -318,7 +312,10 @@ func verifyOne(client *http.Client, reg string, p Pkg) Result {
 // reason — "we couldn't bind this", NOT "this is tampered". Calling a
 // legitimate GitLab-built package INVALID would block commits on a false
 // tamper signal, so that case fails OPEN like the layer's other degradations.
-func bindStatement(stmt inTotoStatement, integrity, identity string) (Status, string) {
+//
+// A GitHub SAN only binds when the cert's Fulcio OIDC issuer is GitHub Actions:
+// a github.com URI minted by any other issuer is not GitHub's word (INVALID).
+func bindStatement(stmt inTotoStatement, integrity, identity, issuer string) (Status, string) {
 	if err := bindDigest(stmt, integrity); err != nil {
 		return StatusInvalid, err.Error()
 	}
@@ -329,7 +326,44 @@ func bindStatement(stmt inTotoStatement, integrity, identity string) (Status, st
 	if signer := githubRepoPath(identity); signer != claimed {
 		return StatusInvalid, fmt.Sprintf("signer %q does not match claimed source repo %q", identity, claimed)
 	}
+	if issuer != fulcioGitHubIssuer {
+		return StatusInvalid, fmt.Sprintf("cert OIDC issuer %q is not GitHub Actions", issuer)
+	}
 	return StatusVerified, ""
+}
+
+// Fulcio OIDC issuer extensions: v2 (DER UTF8String) and the legacy v1 (raw bytes).
+var oidIssuerV2, oidIssuerV1 = asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 1, 8}, asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 57264, 1, 1}
+
+// fulcioIssuer returns the OIDC issuer Fulcio recorded in the cert, or "".
+func fulcioIssuer(leaf *x509.Certificate) string {
+	v1 := ""
+	for _, e := range leaf.Extensions {
+		switch {
+		case e.Id.Equal(oidIssuerV2):
+			var s string
+			if _, err := asn1.UnmarshalWithParams(e.Value, &s, "utf8"); err == nil {
+				return s
+			}
+		case e.Id.Equal(oidIssuerV1):
+			v1 = string(e.Value)
+		}
+	}
+	return v1
+}
+
+// bundleVersion maps a Sigstore bundle mediaType to its minor version (1 = v0.1,
+// 2 = v0.2, 3 = v0.3+); known=false for anything else.
+func bundleVersion(mediaType string) (int, bool) {
+	switch {
+	case mediaType == "application/vnd.dev.sigstore.bundle+json;version=0.1":
+		return 1, true
+	case mediaType == "application/vnd.dev.sigstore.bundle+json;version=0.2":
+		return 2, true
+	case strings.HasPrefix(mediaType, "application/vnd.dev.sigstore.bundle.v0.3"):
+		return 3, true
+	}
+	return 0, false
 }
 
 // githubRepoPath reduces a GitHub URL or identity to "owner/repo" (lowercased),
@@ -423,24 +457,10 @@ func parseCerts(b bundle) (leaf *x509.Certificate, chain []*x509.Certificate, er
 	return leaf, chain, nil
 }
 
-// verifyDSSE checks an ECDSA DSSE signature over the PAE-encoded payload. The
-// hash follows the leaf key's curve (P-256→SHA-256, P-384→SHA-384).
+// verifyDSSE checks a DSSE signature over the PAE-encoded payload with the
+// leaf's key (ECDSA hashed by curve, or Ed25519).
 func verifyDSSE(leaf *x509.Certificate, payloadType string, payload, sig []byte) error {
-	pub, ok := leaf.PublicKey.(*ecdsa.PublicKey)
-	if !ok {
-		return fmt.Errorf("leaf key is not ECDSA")
-	}
-	pae := paeEncode(payloadType, payload)
-	var digest []byte
-	switch bits := pub.Curve.Params().BitSize; {
-	case bits > 256:
-		h := sha512.Sum384(pae)
-		digest = h[:]
-	default:
-		h := sha256.Sum256(pae)
-		digest = h[:]
-	}
-	if !ecdsa.VerifyASN1(pub, digest, sig) {
+	if !sigstore.VerifySig(leaf.PublicKey, paeEncode(payloadType, payload), sig) {
 		return fmt.Errorf("does not verify")
 	}
 	return nil
@@ -462,23 +482,29 @@ func paeEncode(payloadType string, body []byte) []byte {
 	return out
 }
 
-// verifyChain checks the leaf chains to the pinned Fulcio root. Fulcio leaves
-// are short-lived and long-expired by check time, so verification uses the
-// leaf's own NotBefore as the current time (a documented limit: without Rekor
-// we trust the cert's claimed validity window). Bundle-supplied intermediates
-// augment the pinned intermediate pool.
-func verifyChain(leaf *x509.Certificate, bundleChain []*x509.Certificate) error {
-	inter := interPool.Clone()
+// verifyChain checks the leaf chains to a pinned Fulcio CA at time at — the
+// Rekor-authenticated integrated time when there is one, else the leaf's own
+// NotBefore (Fulcio leaves live ~10 minutes and are long expired by check
+// time). Bundle-supplied intermediates augment the pinned pool.
+// Returns the leaf's issuer (for the SCT check).
+func verifyChain(trust *sigstore.TrustedRoot, leaf *x509.Certificate, bundleChain []*x509.Certificate, at time.Time) (*x509.Certificate, error) {
+	roots, inter := trust.Pools(at)
 	for _, c := range bundleChain {
 		inter.AddCert(c)
 	}
-	_, err := leaf.Verify(x509.VerifyOptions{
-		Roots:         rootPool,
+	chains, err := leaf.Verify(x509.VerifyOptions{
+		Roots:         roots,
 		Intermediates: inter,
-		CurrentTime:   leaf.NotBefore,
-		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning, x509.ExtKeyUsageAny},
+		CurrentTime:   at,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning},
 	})
-	return err
+	if err != nil {
+		return nil, err
+	}
+	if len(chains[0]) < 2 {
+		return nil, fmt.Errorf("leaf is itself a trust anchor")
+	}
+	return chains[0][1], nil
 }
 
 // bindDigest confirms a subject in the statement carries the sha512 of the
