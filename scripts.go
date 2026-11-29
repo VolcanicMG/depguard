@@ -398,80 +398,102 @@ func runRootScripts(dir, manager string) error {
 	return cmd.Run()
 }
 
-// pnpmVersion reports the pnpm on PATH ("" when unknown); a var so tests pin it.
-var pnpmVersion = func(dir string) string {
-	cmd := exec.Command("pnpm", "--version")
-	cmd.Dir = dir
-	out, err := cmd.Output()
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(out))
-}
+// pnpmBuildKeys are the pnpm settings that decide which dependencies build.
+var pnpmBuildKeys = []string{"onlyBuiltDependencies", "neverBuiltDependencies", "ignoredBuiltDependencies",
+	"onlyBuiltDependenciesFile", "allowBuilds", "dangerouslyAllowAllBuilds"}
 
 // pnpmBuildPolicy returns which dependencies pnpm ITSELF would have built, so
 // depguard never runs a script pnpm would have skipped (it only narrows):
 //   - an onlyBuiltDependencies list (package.json "pnpm" or pnpm-workspace.yaml)
 //     → only those names;
-//   - no list: pnpm ≥10 builds nothing by default, pnpm <10 builds everything;
-//     an unknown version is treated as ≥10 (the narrower reading);
+//   - no list: pnpm ≥10 builds nothing by default, pnpm <10 builds everything.
+//     The version is the pnpm that actually ran (node_modules/.modules.yaml);
+//     unknown, or disagreeing with package.json's packageManager, reads as ≥10;
 //   - neverBuiltDependencies / ignoredBuiltDependencies always win.
 //
-// Build config it can't read or doesn't understand (unparseable package.json,
-// a list that isn't a plain string list, onlyBuiltDependenciesFile, allowBuilds)
-// yields problem != "" and an allow that runs NOTHING. dangerouslyAllowAllBuilds
-// is not honored, which can only make depguard run fewer scripts than pnpm.
+// Keys are matched EXACTLY, as pnpm does (Go's case-insensitive struct decode
+// would read an "OnlyBuiltDependencies" pnpm ignores). Build config it can't
+// read or doesn't understand — a case/quote/spacing variant of a build key, a
+// non-list value, onlyBuiltDependenciesFile, allowBuilds, a duplicated YAML
+// key — yields problem != "" and an allow that runs NOTHING.
+// dangerouslyAllowAllBuilds is not honored: that can only run fewer scripts.
 func pnpmBuildPolicy(dir string) (allow func(name string) bool, problem string) {
 	none := func(string) bool { return false }
-	var pkg struct {
-		PackageManager string `json:"packageManager"`
-		Pnpm           struct {
-			Only    *[]string `json:"onlyBuiltDependencies"`
-			Never   []string  `json:"neverBuiltDependencies"`
-			Ignored []string  `json:"ignoredBuiltDependencies"`
-			File    *string   `json:"onlyBuiltDependenciesFile"`
-			Allow   any       `json:"allowBuilds"`
-		} `json:"pnpm"`
-	}
+	var only *[]string
+	var never []string
+	pkgManager := ""
 	if b, err := os.ReadFile(filepath.Join(dir, "package.json")); err == nil {
-		if err := json.Unmarshal(b, &pkg); err != nil {
-			return none, "package.json pnpm build config unreadable (" + err.Error() + ")"
+		var top map[string]json.RawMessage
+		if err := json.Unmarshal(b, &top); err != nil {
+			return none, "package.json unreadable (" + err.Error() + ")"
+		}
+		if raw, ok := top["packageManager"]; ok && json.Unmarshal(raw, &pkgManager) != nil {
+			return none, "package.json packageManager is not a string"
+		}
+		for k := range top {
+			if k != "pnpm" && strings.EqualFold(k, "pnpm") {
+				return none, "package.json has a case-variant pnpm key " + strconv.Quote(k)
+			}
+		}
+		if raw, ok := top["pnpm"]; ok {
+			var cfg map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &cfg); err != nil {
+				return none, "package.json pnpm config is not an object"
+			}
+			for k := range cfg {
+				for _, known := range pnpmBuildKeys {
+					if k != known && strings.EqualFold(k, known) {
+						return none, "package.json pnpm has a case-variant key " + strconv.Quote(k)
+					}
+				}
+			}
+			if _, ok := cfg["onlyBuiltDependenciesFile"]; ok {
+				return none, "package.json uses onlyBuiltDependenciesFile, which guard doesn't read"
+			}
+			if _, ok := cfg["allowBuilds"]; ok {
+				return none, "package.json uses allowBuilds, which guard doesn't read"
+			}
+			for _, k := range []string{"onlyBuiltDependencies", "neverBuiltDependencies", "ignoredBuiltDependencies"} {
+				raw, ok := cfg[k]
+				if !ok {
+					continue
+				}
+				var l []string
+				if json.Unmarshal(raw, &l) != nil {
+					return none, "package.json pnpm." + k + " is not a list of names"
+				}
+				if k == "onlyBuiltDependencies" {
+					only = &l
+				} else {
+					never = append(never, l...)
+				}
+			}
 		}
 	}
-	if pkg.Pnpm.File != nil || pkg.Pnpm.Allow != nil {
-		return none, "package.json uses onlyBuiltDependenciesFile/allowBuilds, which guard doesn't read"
-	}
-	only, never := pkg.Pnpm.Only, append(pkg.Pnpm.Never, pkg.Pnpm.Ignored...)
 	if ws, err := os.ReadFile(filepath.Join(dir, "pnpm-workspace.yaml")); err == nil {
-		for _, key := range []string{"onlyBuiltDependenciesFile", "allowBuilds"} {
-			if _, present, _ := yamlTopList(ws, key); present {
-				return none, "pnpm-workspace.yaml uses " + key + ", which guard doesn't read"
-			}
-		}
-		for _, key := range []string{"onlyBuiltDependencies", "neverBuiltDependencies", "ignoredBuiltDependencies"} {
+		for _, key := range pnpmBuildKeys {
 			l, present, understood := yamlTopList(ws, key)
-			if present && !understood {
-				return none, "pnpm-workspace.yaml " + key + " is not a plain string list guard can read"
-			}
-			if !present {
+			switch {
+			case !present:
 				continue
-			}
-			if key == "onlyBuiltDependencies" {
+			case key == "dangerouslyAllowAllBuilds":
+				continue // not honored: narrower
+			case key == "onlyBuiltDependenciesFile" || key == "allowBuilds":
+				return none, "pnpm-workspace.yaml uses " + key + ", which guard doesn't read"
+			case !understood:
+				return none, "pnpm-workspace.yaml " + key + " is not a plain string list guard can read"
+			case key == "onlyBuiltDependencies":
 				only = &l
-			} else {
+			default:
 				never = append(never, l...)
 			}
 		}
 	}
 	all := false
 	if only == nil {
-		ver := strings.TrimPrefix(pkg.PackageManager, "pnpm@")
-		if ver == pkg.PackageManager { // not a pnpm@ pin
-			ver = pnpmVersion(dir)
-		}
-		major, _, _ := strings.Cut(ver, ".")
-		n, err := strconv.Atoi(major)
-		all = err == nil && n < 10
+		ran := pnpmMajor(modulesYAMLPackageManager(dir))
+		declared := pnpmMajor(pkgManager)
+		all = ran >= 0 && ran < 10 && (declared < 0 || declared == ran)
 	}
 	return func(name string) bool {
 		if slices.Contains(never, name) {
@@ -481,53 +503,111 @@ func pnpmBuildPolicy(dir string) (allow func(name string) bool, problem string) 
 	}, ""
 }
 
+// modulesYAMLPackageManager is the "packageManager: pnpm@x" line pnpm records
+// in node_modules/.modules.yaml — the pnpm that actually installed the tree.
+func modulesYAMLPackageManager(dir string) string {
+	raw, err := os.ReadFile(filepath.Join(dir, "node_modules", ".modules.yaml"))
+	if err != nil {
+		return ""
+	}
+	for _, ln := range strings.Split(string(raw), "\n") {
+		if v, ok := strings.CutPrefix(ln, "packageManager:"); ok {
+			return strings.Trim(strings.TrimSpace(v), `'"`)
+		}
+	}
+	return ""
+}
+
+// pnpmMajor parses "pnpm@10.4.0[+sha…]" → 10, or -1 when it isn't one.
+func pnpmMajor(pm string) int {
+	ver, ok := strings.CutPrefix(pm, "pnpm@")
+	if !ok {
+		return -1
+	}
+	major, _, _ := strings.Cut(ver, ".")
+	n, err := strconv.Atoi(major)
+	if err != nil {
+		return -1
+	}
+	return n
+}
+
 // yamlTopList reads a top-level YAML string list, block (`key:\n  - a`) or
-// single-line flow (`key: [a, 'b']`). present: the key exists; understood:
-// every line under it was a plain list item (anything else — a map, a nested
-// value, an unterminated flow list — means guard can't vouch for it).
+// single-line flow (`key: [a, 'b']`). present: the key exists (in ANY spelling
+// YAML treats as that key); understood: guard read it exactly — false for a
+// quoted key or `key :`, a duplicated key, a map/scalar/anchor value, a nested
+// item, or a flow item it can't split cleanly. Callers must run nothing then.
 func yamlTopList(raw []byte, key string) (list []string, present, understood bool) {
 	in := false
 	understood = true
 	for _, ln := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
-		if rest, found := strings.CutPrefix(ln, key+":"); found {
-			present, in = true, true
-			rest = strings.TrimSpace(rest)
-			if j := strings.Index(rest, " #"); j >= 0 {
-				rest = strings.TrimSpace(rest[:j])
+		if ln != "" && ln[0] != ' ' && ln[0] != '\t' && ln[0] != '#' && ln[0] != '-' {
+			in = false // a top-level line ends the previous block
+			k, rest, hasColon := strings.Cut(ln, ":")
+			if !hasColon || strings.Trim(strings.TrimSpace(k), `'"`) != key {
+				continue
 			}
+			if present || k != key { // duplicate key, or quoted / "key :" spelling
+				understood = false
+			}
+			present = true
+			rest = stripYAMLComment(strings.TrimSpace(rest))
 			switch {
 			case rest == "":
+				in = true
 			case strings.HasPrefix(rest, "[") && strings.HasSuffix(rest, "]"):
-				for _, v := range strings.Split(strings.Trim(rest, "[]"), ",") {
-					if v = strings.Trim(strings.TrimSpace(v), `'"`); v != "" {
-						list = append(list, v)
+				for _, v := range strings.Split(rest[1:len(rest)-1], ",") {
+					item, ok := yamlScalar(strings.TrimSpace(v))
+					if !ok {
+						understood = false
+					} else if item != "" {
+						list = append(list, item)
 					}
 				}
-				in = false
 			default:
-				understood, in = false, false
+				understood = false
 			}
 			continue
 		}
 		if !in {
 			continue
 		}
-		t := strings.TrimSpace(ln)
-		if t == "" || strings.HasPrefix(t, "#") {
-			continue
-		}
-		if ln[0] != ' ' && ln[0] != '\t' && !strings.HasPrefix(ln, "-") {
-			in = false // next top-level key
+		t := stripYAMLComment(strings.TrimSpace(ln))
+		if t == "" {
 			continue
 		}
 		v, isItem := strings.CutPrefix(t, "- ")
-		if !isItem || strings.ContainsAny(v, ":{[") {
+		item, ok := yamlScalar(strings.TrimSpace(v))
+		if !isItem || !ok || item == "" {
 			understood = false
 			continue
 		}
-		list = append(list, strings.Trim(strings.TrimSpace(v), `'"`))
+		list = append(list, item)
 	}
 	return list, present, understood
+}
+
+// stripYAMLComment drops a trailing " #…" (or a whole "#…") comment.
+func stripYAMLComment(t string) string {
+	if strings.HasPrefix(t, "#") {
+		return ""
+	}
+	if i := strings.Index(t, " #"); i >= 0 {
+		return strings.TrimSpace(t[:i])
+	}
+	return t
+}
+
+// yamlScalar accepts a plain or fully-quoted package name; anything with YAML
+// syntax in it (a stray quote, ':', '{', '[', '&', '*', ',') is not understood.
+func yamlScalar(v string) (string, bool) {
+	if len(v) >= 2 && (v[0] == '\'' || v[0] == '"') && v[len(v)-1] == v[0] {
+		v = v[1 : len(v)-1]
+	}
+	if strings.ContainsAny(v, `'":{}[]&*,!|>%`+"`") {
+		return "", false
+	}
+	return v, true
 }
 
 // wrapIndent hard-wraps s every width bytes (runes kept whole), continuing each

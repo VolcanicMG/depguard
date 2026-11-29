@@ -1056,7 +1056,9 @@ Five capabilities added in one pass:
      pnpm, AND yarn through the same ephemeral cooldown proxy (registry override
      by flag for npm/pnpm, by env for yarn berry). Closes the loudest §11d gap.
      v1.4.0: boxed script approval for pnpm (real .pnpm/<name>@<ver> dirs,
-     respecting onlyBuiltDependencies — guard only narrows what pnpm would run).
+     respecting onlyBuiltDependencies — guard only narrows what pnpm would run:
+     keys are read exactly, unreadable build config runs nothing, and the pnpm
+     version is the one node_modules/.modules.yaml says actually ran).
      An entry with no
      integrity hash (any manager) never inherits an approval and a yes for it
      is never saved; an unbound decision never overwrites a bound one. yarn: deferred, and

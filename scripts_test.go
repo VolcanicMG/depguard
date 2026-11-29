@@ -317,33 +317,48 @@ func TestHandleScriptsYarnDeferred(t *testing.T) {
 	}
 }
 
+// writePolicyDir lays down package.json, an optional pnpm-workspace.yaml and,
+// when ran != "", node_modules/.modules.yaml recording the pnpm that ran.
+func writePolicyDir(t *testing.T, pkgJSON, workspace, ran string) string {
+	t.Helper()
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "package.json"), []byte(pkgJSON), 0o644)
+	if workspace != "" {
+		os.WriteFile(filepath.Join(dir, "pnpm-workspace.yaml"), []byte(workspace), 0o644)
+	}
+	if ran != "" {
+		os.MkdirAll(filepath.Join(dir, "node_modules"), 0o755)
+		os.WriteFile(filepath.Join(dir, "node_modules", ".modules.yaml"), []byte("layoutVersion: 5\npackageManager: pnpm@"+ran+"\nnodeLinker: isolated\n"), 0o644)
+	}
+	return dir
+}
+
 func TestPnpmBuildPolicy(t *testing.T) {
-	orig := pnpmVersion
-	defer func() { pnpmVersion = orig }()
 	cases := []struct {
-		name, pkgJSON, workspace, pathVer string
-		want                              map[string]bool
+		name, pkgJSON, workspace, ran string
+		want                          map[string]bool
 	}{
 		{"list in package.json", `{"pnpm":{"onlyBuiltDependencies":["a"]}}`, "", "9.0.0", map[string]bool{"a": true, "b": false}},
 		{"empty list builds nothing", `{"pnpm":{"onlyBuiltDependencies":[]}}`, "", "9.0.0", map[string]bool{"a": false}},
-		{"workspace block list", `{}`, "packages:\n  - 'pkgs/*'\nonlyBuiltDependencies:\n  - a\n  - '@s/c'\nother: 1\n", "10.0.0", map[string]bool{"a": true, "@s/c": true, "b": false}},
-		{"workspace flow list", `{}`, "onlyBuiltDependencies: [a, 'b']\n", "10.0.0", map[string]bool{"a": true, "b": true, "c": false}},
-		{"pnpm 9 builds all", `{"packageManager":"pnpm@9.15.0"}`, "", "", map[string]bool{"a": true}},
-		{"pnpm 10 builds none", `{"packageManager":"pnpm@10.0.0+sha512.abc"}`, "", "", map[string]bool{"a": false}},
-		{"PATH pnpm 8 builds all", `{}`, "", "8.15.0", map[string]bool{"a": true}},
+		{"workspace block list", `{}`, "packages:\n  - 'pkgs/*'\nonlyBuiltDependencies:\n  - a # the bundler\n  - '@s/c'\nother: 1\n", "10.0.0", map[string]bool{"a": true, "@s/c": true, "b": false}},
+		{"workspace unindented list", `{}`, "onlyBuiltDependencies:\n- a\n", "10.0.0", map[string]bool{"a": true, "b": false}},
+		{"workspace flow list", `{}`, "onlyBuiltDependencies: [a, 'b'] # ok\n", "10.0.0", map[string]bool{"a": true, "b": true, "c": false}},
+		{"pnpm 9 ran: builds all", `{}`, "", "9.15.0", map[string]bool{"a": true}},
+		{"pnpm 10 ran: builds none", `{}`, "", "10.0.0", map[string]bool{"a": false}},
+		{"declared 9 but 10 ran", `{"packageManager":"pnpm@9.15.0"}`, "", "10.2.0", map[string]bool{"a": false}},
+		{"declared 10 but 9 ran", `{"packageManager":"pnpm@10.0.0"}`, "", "9.15.0", map[string]bool{"a": false}},
+		{"declared 9 only (nothing ran)", `{"packageManager":"pnpm@9.15.0"}`, "", "", map[string]bool{"a": false}},
 		{"unknown version → narrow", `{}`, "", "", map[string]bool{"a": false}},
 		{"never wins", `{"pnpm":{"neverBuiltDependencies":["a"]}}`, "", "9.0.0", map[string]bool{"a": false, "b": true}},
 		{"ignored wins", `{"pnpm":{"onlyBuiltDependencies":["a","b"],"ignoredBuiltDependencies":["b"]}}`, "", "9.0.0", map[string]bool{"a": true, "b": false}},
 		{"workspace ignored", `{}`, "onlyBuiltDependencies:\n  - a\nignoredBuiltDependencies:\n  - a\n", "9.0.0", map[string]bool{"a": false}},
+		{"dangerouslyAllowAllBuilds not honored", `{"pnpm":{"dangerouslyAllowAllBuilds":true}}`, "", "10.0.0", map[string]bool{"a": false}},
 	}
 	for _, c := range cases {
-		dir := t.TempDir()
-		os.WriteFile(filepath.Join(dir, "package.json"), []byte(c.pkgJSON), 0o644)
-		if c.workspace != "" {
-			os.WriteFile(filepath.Join(dir, "pnpm-workspace.yaml"), []byte(c.workspace), 0o644)
+		allow, problem := pnpmBuildPolicy(writePolicyDir(t, c.pkgJSON, c.workspace, c.ran))
+		if problem != "" {
+			t.Errorf("%s: unexpected problem %q", c.name, problem)
 		}
-		pnpmVersion = func(string) string { return c.pathVer }
-		allow, _ := pnpmBuildPolicy(dir)
 		for name, want := range c.want {
 			if got := allow(name); got != want {
 				t.Errorf("%s: allow(%q) = %v, want %v", c.name, name, got, want)
@@ -456,26 +471,30 @@ func TestHandleScriptsRefusesControlInKey(t *testing.T) {
 // P3: build config guard can't read or understand runs NOTHING (and says so),
 // whatever pnpm version — depguard may only narrow.
 func TestPnpmBuildPolicyUnreadableRunsNothing(t *testing.T) {
-	orig := pnpmVersion
-	defer func() { pnpmVersion = orig }()
-	pnpmVersion = func(string) string { return "9.0.0" } // would otherwise build all
-	for name, files := range map[string]map[string]string{
-		"bad package.json":    {"package.json": `{"pnpm":`},
-		"wrong type":          {"package.json": `{"pnpm":{"onlyBuiltDependencies":"a"}}`},
-		"list file":           {"package.json": `{"pnpm":{"onlyBuiltDependenciesFile":"allow.json"}}`},
-		"allowBuilds":         {"package.json": `{}`, "pnpm-workspace.yaml": "allowBuilds:\n  a: true\n"},
-		"workspace map":       {"package.json": `{}`, "pnpm-workspace.yaml": "onlyBuiltDependencies:\n  a: true\n"},
-		"workspace scalar":    {"package.json": `{}`, "pnpm-workspace.yaml": "onlyBuiltDependencies: a\n"},
-		"unterminated flow":   {"package.json": `{}`, "pnpm-workspace.yaml": "onlyBuiltDependencies: [a,\n  b]\n"},
-		"workspace list file": {"package.json": `{}`, "pnpm-workspace.yaml": "onlyBuiltDependenciesFile: x.json\n"},
+	// pnpm 9 ran, so a mis-read "no list" would build EVERYTHING: each input
+	// below must instead run nothing (never broader than an exact parse).
+	for name, c := range map[string]struct{ pkgJSON, workspace string }{
+		"bad package.json":          {`{"pnpm":`, ""},
+		"wrong type":                {`{"pnpm":{"onlyBuiltDependencies":"a"}}`, ""},
+		"case-variant build key":    {`{"pnpm":{"OnlyBuiltDependencies":["a"]}}`, ""},
+		"case-variant pnpm key":     {`{"PNPM":{"onlyBuiltDependencies":["a"]}}`, ""},
+		"list file":                 {`{"pnpm":{"onlyBuiltDependenciesFile":"allow.json"}}`, ""},
+		"allowBuilds":               {`{}`, "allowBuilds:\n  a: true\n"},
+		"workspace map":             {`{}`, "onlyBuiltDependencies:\n  a: true\n"},
+		"workspace scalar":          {`{}`, "onlyBuiltDependencies: a\n"},
+		"workspace anchor":          {`{}`, "onlyBuiltDependencies: *list\n"},
+		"unterminated flow":         {`{}`, "onlyBuiltDependencies: [a,\n  b]\n"},
+		"quoted flow item w/ comma": {`{}`, "onlyBuiltDependencies: [a, 'b,c']\n"},
+		"duplicate key":             {`{}`, "onlyBuiltDependencies:\n  - a\nonlyBuiltDependencies:\n  - b\n"},
+		"quoted key":                {`{}`, "'onlyBuiltDependencies':\n  - a\n"},
+		"key space colon":           {`{}`, "onlyBuiltDependencies :\n  - a\n"},
+		"nested item":               {`{}`, "onlyBuiltDependencies:\n  - a:\n      x: 1\n"},
+		"workspace list file":       {`{}`, "onlyBuiltDependenciesFile: x.json\n"},
+		"never as map":              {`{}`, "neverBuiltDependencies:\n  a: true\n"},
 	} {
-		dir := t.TempDir()
-		for f, body := range files {
-			os.WriteFile(filepath.Join(dir, f), []byte(body), 0o644)
-		}
-		allow, problem := pnpmBuildPolicy(dir)
-		if problem == "" || allow("a") {
-			t.Errorf("%s: problem=%q allow(a)=%v; want a problem and nothing allowed", name, problem, allow("a"))
+		allow, problem := pnpmBuildPolicy(writePolicyDir(t, c.pkgJSON, c.workspace, "9.0.0"))
+		if problem == "" || allow("a") || allow("b") || allow("zzz") {
+			t.Errorf("%s: problem=%q allow(a)=%v allow(zzz)=%v; want a problem and nothing allowed", name, problem, allow("a"), allow("zzz"))
 		}
 	}
 }
