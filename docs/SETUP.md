@@ -541,6 +541,12 @@ All deliberate hardening; each one can turn a previously green repo red or chang
   `packageManager` pin that disagrees is refused; Berry repos with a committed `yarnPath`
   get a notice.
 - **provenance**: bundles with no transparency-log evidence print `unlogged` (never gates).
+- **pnpm build scripts are approved one by one only for simple `pnpm-workspace.yaml` files.**
+  guard reads that file through a strict allowlist grammar (plain `key:` lines, plain
+  `- item` lists, plain `[a, b]` flow lists). Anything richer (quoted globs, `catalog:` /
+  `overrides:` maps, anchors) makes it run **no** dependency builds and say why — the
+  same as 1.3.0, where pnpm scripts never ran. Put the build allowlist in package.json
+  `"pnpm": {"onlyBuiltDependencies": [...]}` to keep it readable.
 
 | Symptom | Cause / fix |
 |---|---|
