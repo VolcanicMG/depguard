@@ -306,6 +306,10 @@ Tips:
   signature, Rekor transparency-log entry, Fulcio cert chain, tarball-digest
   binding) and blocks a tampered claim. Both `new-maintainer` and `provenance`
   fetch per package, so they're off by default.
+  `unused` lists declared deps nothing imports, runs from a script or
+  names in a tool config — report-only, never gates; off by default because it
+  walks the source tree on every `guard check`. Run `guard unused` once first to
+  see what it reports; it's a heuristic, so confirm before removing a dep.
 - **Rotating the Sigstore trust root.** `provenance` checks against an embedded
   `internal/sigstore/trusted_root.json` (no TUF). `guard status` shows its
   `trust-root` row (fetch date, age, sha256). If Sigstore rotates a Fulcio CA or
@@ -492,7 +496,7 @@ install. Don't raise `advisory-threshold` for this — that loosens every packag
 Expose the scanners to an AI agent over stdio:
 
 ```sh
-guard mcp        # tools: scan_package, check_dependencies
+guard mcp        # tools: scan_package, check_dependencies, find_unused_dependencies
 ```
 
 Every result is wrapped as **untrusted data**, and the scanner flags
