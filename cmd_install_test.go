@@ -157,3 +157,31 @@ func TestAmbiguousLockfilesFailClosed(t *testing.T) {
 		t.Errorf("ci: err = %v", err)
 	}
 }
+
+// H-1: a poisoned npm-shrinkwrap.json (what npm installs) beside a benign
+// package-lock.json (what the gates used to read) → check and install refuse.
+func TestShrinkwrapBesidePackageLockRefused(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "package-lock.json"), []byte(`{"lockfileVersion":3,"packages":{"node_modules/ok":{"version":"1.0.0","integrity":"sha512-A"}}}`), 0o644)
+	os.WriteFile(filepath.Join(dir, "npm-shrinkwrap.json"), []byte(`{"lockfileVersion":3,"packages":{"node_modules/evil":{"version":"6.6.6","resolved":"https://evil.example/e.tgz"}}}`), 0o644)
+	if _, err := gatherCheck(dir, config.Config{}, true); err == nil || !strings.Contains(err.Error(), "npm-shrinkwrap.json, package-lock.json") {
+		t.Errorf("check: err = %v", err)
+	}
+	t.Chdir(dir)
+	if err := cmdInstall("install", nil); err == nil || !strings.Contains(err.Error(), "ambiguous lockfiles") {
+		t.Errorf("install: err = %v", err)
+	}
+}
+
+// H-1: shrinkwrap alone is gated like package-lock (an off-registry entry fails).
+func TestShrinkwrapAloneIsChecked(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "npm-shrinkwrap.json"), []byte(`{"lockfileVersion":3,"packages":{"node_modules/evil":{"version":"6.6.6","resolved":"https://evil.example/e.tgz","integrity":"sha512-E"}}}`), 0o644)
+	res, err := gatherCheck(dir, config.Config{Registry: "http://127.0.0.1:9"}, true) // loopback: no OSV call
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.OK {
+		t.Errorf("an off-registry shrinkwrap entry passed the check: %+v", res)
+	}
+}

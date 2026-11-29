@@ -61,6 +61,12 @@ func BuildGraph(dir, manager string) (*Graph, error) {
 	if name == "" {
 		return nil, fmt.Errorf("no dependency graph for %q", manager)
 	}
+	if manager == "npm" {
+		var err error
+		if name, err = npmLockName(dir); err != nil {
+			return nil, err
+		}
+	}
 	raw, err := os.ReadFile(filepath.Join(dir, name))
 	if err != nil {
 		return nil, err // includes os.ErrNotExist — caller maps it to a helpful message

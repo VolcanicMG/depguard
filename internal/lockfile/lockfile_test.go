@@ -624,3 +624,32 @@ func TestInstalledAtAmbiguousNodeLockfiles(t *testing.T) {
 		t.Errorf("node + requirements.txt flagged ambiguous: %v", err)
 	}
 }
+
+// H-1: npm installs npm-shrinkwrap.json over package-lock.json, so it is a node
+// lockfile: alone it is read (gates, scripts, why); beside another node
+// lockfile it is ambiguous.
+func TestShrinkwrapIsANodeLockfile(t *testing.T) {
+	const sw = `{"lockfileVersion":3,"packages":{"":{"dependencies":{"sw":"1.0.0"}},"node_modules/sw":{"version":"1.0.0","integrity":"sha512-S"}}}`
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "npm-shrinkwrap.json"), []byte(sw), 0o644)
+	if pkgs, _, err := InstalledAt(dir, ""); err != nil || len(pkgs) != 1 || pkgs[0].Name != "sw" {
+		t.Errorf("shrinkwrap alone: %v %v", pkgs, err)
+	}
+	if es, err := ScriptEntries(dir, "npm"); err != nil || len(es) != 1 || es[0].Path != "node_modules/sw" {
+		t.Errorf("ScriptEntries on shrinkwrap: %v %v", es, err)
+	}
+	if g, err := BuildGraph(dir, "npm"); err != nil || !g.Roots["sw"] {
+		t.Errorf("why on shrinkwrap: %v", err)
+	}
+	for _, other := range []string{"package-lock.json", "pnpm-lock.yaml", "yarn.lock"} {
+		d := t.TempDir()
+		os.WriteFile(filepath.Join(d, "npm-shrinkwrap.json"), []byte(sw), 0o644)
+		os.WriteFile(filepath.Join(d, other), []byte(sw), 0o644)
+		if _, _, err := InstalledAt(d, ""); !errors.Is(err, ErrAmbiguous) {
+			t.Errorf("shrinkwrap + %s: InstalledAt err = %v", other, err)
+		}
+		if _, err := ScriptEntries(d, "npm"); other == "package-lock.json" && !errors.Is(err, ErrAmbiguous) {
+			t.Errorf("shrinkwrap + %s: ScriptEntries err = %v", other, err)
+		}
+	}
+}

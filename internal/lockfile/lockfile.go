@@ -111,8 +111,13 @@ func Installed(dir string) ([]Pkg, error) {
 // lockfileNames is the search order for "which lockfile does this project use".
 // Two NODE lockfiles fail closed (ErrAmbiguous). ponytail: a node lockfile AND
 // requirements.txt is checked as npm only; a per-ecosystem scan is the upgrade.
-// The first three entries must stay the node lockfiles (Ambiguous slices them).
-var lockfileNames = []string{"package-lock.json", "pnpm-lock.yaml", "yarn.lock", "requirements.txt"}
+// The first four entries must stay the node lockfiles (nodeLockfiles).
+var lockfileNames = []string{"npm-shrinkwrap.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "requirements.txt"}
+
+// nodeLockfiles are lockfileNames' node entries. npm-shrinkwrap.json is one:
+// npm installs from it IN PREFERENCE to package-lock.json, so a gate that
+// ignored it would vet a file the install never read.
+var nodeLockfiles = lockfileNames[:4]
 
 // InstalledAt is Installed for a specific git ref: "" reads the WORKING TREE,
 // ":" reads the index (what a commit would contain), and a sha reads that
@@ -172,7 +177,7 @@ func ambiguous(names []string) error {
 // more than one node lockfile, else nil. install/ci call it before resolving.
 func Ambiguous(dir string) error {
 	var found []string
-	for _, name := range lockfileNames[:3] { // the node lockfiles
+	for _, name := range nodeLockfiles {
 		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
 			found = append(found, name)
 		}
@@ -412,13 +417,30 @@ func dedupePkgs(in []Pkg) []Pkg {
 	return out
 }
 
-// parse reads and flattens the lockfile's packages map.
+// parse reads and flattens the npm lockfile's packages map.
 func parse(dir string) ([]Entry, error) {
-	raw, err := os.ReadFile(filepath.Join(dir, "package-lock.json"))
+	name, err := npmLockName(dir)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, name))
 	if err != nil {
 		return nil, err
 	}
 	return parseBytes(raw)
+}
+
+// npmLockName is the npm lockfile npm itself would install from:
+// npm-shrinkwrap.json when present, else package-lock.json. Two node
+// lockfiles are ErrAmbiguous, never a silent pick.
+func npmLockName(dir string) (string, error) {
+	if err := Ambiguous(dir); err != nil {
+		return "", err
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "npm-shrinkwrap.json")); err == nil {
+		return "npm-shrinkwrap.json", nil
+	}
+	return "package-lock.json", nil
 }
 
 // parseBytes flattens raw lockfile JSON into entries.

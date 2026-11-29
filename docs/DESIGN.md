@@ -782,7 +782,9 @@ agents.
                                     entries stay OUT of the integrity gates
                                     rather than being claimed as verified;
                                     check spans all
-                                    three managers. Two node lockfiles at once
+                                    three managers (npm-shrinkwrap.json counts:
+                                    npm installs it over package-lock.json, and
+                                    is read like one). Two node lockfiles at once
                                     FAIL CLOSED ("ambiguous lockfiles", in
                                     install, ci and check — every ref): install
                                     picks one by manager, the gates read another,
