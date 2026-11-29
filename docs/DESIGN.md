@@ -323,8 +323,11 @@ entries run parent-first, so otherwise a parent's script could swap a nested
 dependency's dir for a symlink to a host path before that dependency's run mounts
 it, or rewrite the dependency's install script. And the box never
 writes the original files: they're moved aside as the restore copy and the script
-runs on a **fresh copy** (new inodes), so a pnpm package's hardlinks into the global
-store can't carry a write out to every other project. Restore renames the original
+runs on a **fresh copy** (new inodes, permission bits kept, symlinks recreated —
+never followed), on every run, so a pnpm package's hardlinks into the global store
+can't carry a write out to every other project. A pnpm layout that puts package
+dirs anywhere but `node_modules/.pnpm` (custom `virtualStoreDir`, the global virtual
+store, `nodeLinker: hoisted|pnp`) fails closed: no scripts run, and guard says why. Restore renames the original
 back into that same real directory.
 
 **Watched, not blindly blocked** — run instrumented so we see *intent*:

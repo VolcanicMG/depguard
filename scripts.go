@@ -25,9 +25,9 @@ import (
 // detectManager chose; it decides where package dirs and integrity come from.
 func handleScripts(dir, manager string, cfg config.Config, appr *approvals.File) error {
 	entries, err := lockfile.ScriptEntries(dir, manager)
-	if errors.Is(err, lockfile.ErrYarnScripts) {
-		fmt.Fprintf(os.Stderr, "guard: yarn install ran with lifecycle scripts disabled. %v —\n"+
-			"       if a dependency's postinstall is genuinely needed, review and run it manually.\n", err)
+	if errors.Is(err, lockfile.ErrYarnScripts) || errors.Is(err, lockfile.ErrPnpmLayout) {
+		fmt.Fprintf(os.Stderr, "guard: %s install ran with lifecycle scripts disabled. %v —\n"+
+			"       if a dependency's postinstall is genuinely needed, review and run it manually.\n", manager, err)
 		return nil
 	}
 	if err != nil {

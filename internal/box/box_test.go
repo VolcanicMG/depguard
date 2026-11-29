@@ -797,3 +797,51 @@ func TestPkgDirRefusesIntermediateSymlink(t *testing.T) {
 		t.Errorf("the real path was refused: %v", err)
 	}
 }
+
+// P2: the fresh copy keeps permission bits (exe stays exe, private stays
+// private, a read-only dir is still filled), recreates symlinks as symlinks
+// instead of copying what they point at, and breaks every hardlink.
+func TestIsolateKeepsModesAndLinks(t *testing.T) {
+	_, dir := pkgUnder(t, "m")
+	writeFile(t, dir, "run.sh", "#!/bin/sh")
+	os.Chmod(filepath.Join(dir, "run.sh"), 0o755)
+	writeFile(t, dir, "private", "x")
+	os.Chmod(filepath.Join(dir, "private"), 0o600)
+	os.MkdirAll(filepath.Join(dir, "ro"), 0o755)
+	writeFile(t, filepath.Join(dir, "ro"), "f", "y")
+	os.Chmod(filepath.Join(dir, "ro"), 0o555)
+	defer os.Chmod(filepath.Join(dir, "ro"), 0o755)
+	secret := filepath.Join(t.TempDir(), "secret")
+	os.WriteFile(secret, []byte("hush"), 0o600)
+	if err := os.Symlink(secret, filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	store := filepath.Join(t.TempDir(), "store")
+	os.WriteFile(store, []byte("pristine"), 0o644)
+	if err := os.Link(store, filepath.Join(dir, "linked.js")); err != nil {
+		t.Skipf("hardlinks unsupported: %v", err)
+	}
+
+	backup := dir + ".guard-backup"
+	if err := isolate(dir, backup); err != nil {
+		t.Fatalf("isolate: %v", err)
+	}
+	defer os.Chmod(filepath.Join(backup, "ro"), 0o755)
+	for name, want := range map[string]os.FileMode{"run.sh": 0o755, "private": 0o600, "ro": 0o555 | os.ModeDir} {
+		if fi, err := os.Lstat(filepath.Join(dir, name)); err != nil || fi.Mode() != want {
+			t.Errorf("%s mode = %v (%v), want %v", name, fi.Mode(), err, want)
+		}
+	}
+	if fi, err := os.Lstat(filepath.Join(dir, "link")); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("symlink was followed instead of recreated: %v %v", fi.Mode(), err)
+	}
+	boxFile, _ := os.Stat(filepath.Join(dir, "linked.js"))
+	storeFile, _ := os.Stat(store)
+	if os.SameFile(boxFile, storeFile) {
+		t.Error("linked.js in the box copy is still the store's inode")
+	}
+	os.WriteFile(filepath.Join(dir, "linked.js"), []byte("PWNED"), 0o644)
+	if b, _ := os.ReadFile(store); string(b) != "pristine" {
+		t.Errorf("store poisoned: %q", b)
+	}
+}

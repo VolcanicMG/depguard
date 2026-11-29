@@ -184,3 +184,37 @@ func TestValidPath(t *testing.T) {
 		}
 	}
 }
+
+// P2: any layout that moves package dirs away from node_modules/.pnpm fails
+// closed (the config is only used to refuse); the default layout passes.
+func TestPnpmLayoutFailsClosed(t *testing.T) {
+	cases := map[string]map[string]string{
+		"custom store (.modules.yaml)": {"node_modules/.modules.yaml": "nodeLinker: isolated\nvirtualStoreDir: /home/u/elsewhere\n"},
+		"global virtual store":         {"node_modules/.modules.yaml": "enableGlobalVirtualStore: true\n"},
+		"hoisted (.npmrc)":             {".npmrc": "node-linker=hoisted\n"},
+		"pnp (workspace yaml)":         {"pnpm-workspace.yaml": "nodeLinker: pnp\n"},
+		"custom store (.npmrc)":        {".npmrc": "virtual-store-dir=../vs\n"},
+		"no .pnpm dir":                 {"node_modules/x/package.json": "{}"},
+	}
+	for name, files := range cases {
+		dir := t.TempDir()
+		write(t, dir, "pnpm-lock.yaml", pnpmV9Lock)
+		for f, body := range files {
+			mk(t, dir, filepath.Dir(f), "")
+			write(t, dir, f, body)
+		}
+		if name != "no .pnpm dir" {
+			mk(t, dir, "node_modules/.pnpm/esbuild@0.20.0/node_modules/esbuild", "")
+		}
+		if _, err := ScriptEntries(dir, "pnpm"); !errors.Is(err, ErrPnpmLayout) {
+			t.Errorf("%s: err = %v, want ErrPnpmLayout", name, err)
+		}
+	}
+	dir := t.TempDir()
+	write(t, dir, "pnpm-lock.yaml", pnpmV9Lock)
+	mk(t, dir, "node_modules/.pnpm/esbuild@0.20.0/node_modules/esbuild", "")
+	write(t, dir, "node_modules/.modules.yaml", "nodeLinker: isolated\nvirtualStoreDir: .pnpm\n")
+	if got, err := ScriptEntries(dir, "pnpm"); err != nil || len(got) != 1 {
+		t.Errorf("default layout: %v %v", got, err)
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -421,17 +422,93 @@ func PkgDir(projectDir, relPath string) (string, error) {
 }
 
 // isolate moves pkgDir aside to backupDir and puts a fresh copy (new inodes)
-// back in its place: the backup keeps the original bytes for restore, and the
-// copy is what the script may write. On a failed copy the original is put back.
+// back in its place, on EVERY run, before the rw mount: the backup keeps the
+// original bytes for restore, and the copy is what the script may write. A
+// pnpm package's files are hardlinks into the machine-wide store, so an
+// O_TRUNC/append through one would poison every project. On a failed copy the
+// original is put back.
 func isolate(pkgDir, backupDir string) error {
 	if err := os.Rename(pkgDir, backupDir); err != nil {
 		return fmt.Errorf("pre-run backup: %w", err)
 	}
-	if err := os.CopyFS(pkgDir, os.DirFS(backupDir)); err != nil {
+	if err := copyTree(pkgDir, backupDir); err != nil {
 		_, rerr := restore(pkgDir, backupDir)
 		return errors.Join(fmt.Errorf("pre-run copy: %w", err), rerr)
 	}
 	return nil
+}
+
+// copyTree copies src to a NEW dst, never following a symlink: regular files
+// get fresh inodes with their permission bits kept, symlinks are recreated as
+// symlinks, directories keep their mode (applied last, so a read-only dir can
+// still be filled). Anything else (device, socket, fifo) is refused.
+func copyTree(dst, src string) error {
+	type dirMode struct {
+		path string
+		mode fs.FileMode
+	}
+	var dirs []dirMode
+	err := filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(src, path)
+		to := filepath.Join(dst, rel)
+		info, err := d.Info() // Lstat semantics: WalkDir never follows links
+		if err != nil {
+			return err
+		}
+		switch m := info.Mode(); {
+		case m.IsDir():
+			dirs = append(dirs, dirMode{to, m.Perm()})
+			return os.Mkdir(to, 0o700)
+		case m&fs.ModeSymlink != 0:
+			target, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			return os.Symlink(target, to)
+		case m.IsRegular():
+			return copyFile(to, path, info)
+		default:
+			return fmt.Errorf("%s: unsupported file type %v", rel, m.Type())
+		}
+	})
+	if err != nil {
+		return err
+	}
+	for i := len(dirs) - 1; i >= 0; i-- { // deepest first
+		if err := os.Chmod(dirs[i].path, dirs[i].mode); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// copyFile copies the regular file src (as Lstat'd into want) to a new dst.
+// The opened file must be the one that was Lstat'd: a path swapped for a
+// symlink in between is refused rather than followed.
+func copyFile(dst, src string, want fs.FileInfo) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	if got, err := in.Stat(); err != nil || !os.SameFile(got, want) {
+		return fmt.Errorf("%s changed while being copied", src)
+	}
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	return os.Chmod(dst, want.Mode().Perm()) // exact bits, not umask-filtered
 }
 
 // Run executes the package's install scripts inside the sealed container,

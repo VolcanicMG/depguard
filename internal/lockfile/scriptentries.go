@@ -60,9 +60,15 @@ func pnpmScriptEntries(dir string) ([]Entry, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := pnpmLayoutOK(dir); err != nil {
+		return nil, err
+	}
 	store, err := os.ReadDir(filepath.Join(dir, "node_modules", ".pnpm"))
 	if os.IsNotExist(err) {
-		return nil, nil // nothing installed yet
+		if _, nerr := os.Lstat(filepath.Join(dir, "node_modules")); os.IsNotExist(nerr) {
+			return nil, nil // nothing installed yet
+		}
+		return nil, fmt.Errorf("%w: node_modules has no .pnpm virtual store", ErrPnpmLayout)
 	}
 	if err != nil {
 		return nil, err
@@ -84,6 +90,57 @@ func pnpmScriptEntries(dir string) ([]Entry, error) {
 		}
 	}
 	return out, nil
+}
+
+// ErrPnpmLayout: the install isn't pnpm's default isolated layout (store dirs
+// under node_modules/.pnpm), so package dirs can't be located — and may sit
+// outside the repo. Fail closed: no scripts run.
+var ErrPnpmLayout = errors.New("pnpm layout guard can't box")
+
+// pnpmLayoutOK refuses any configuration that moves package dirs away from
+// node_modules/.pnpm: a custom virtualStoreDir, the global virtual store, or a
+// non-isolated nodeLinker (hoisted / pnp), as recorded by pnpm itself in
+// node_modules/.modules.yaml or set in .npmrc / pnpm-workspace.yaml. That
+// config is only ever used to REFUSE, never followed to find dirs.
+func pnpmLayoutOK(dir string) error {
+	defaultStore := map[string]bool{
+		".pnpm": true, "node_modules/.pnpm": true,
+		filepath.Join(dir, "node_modules", ".pnpm"): true,
+	}
+	if real, err := filepath.EvalSymlinks(dir); err == nil {
+		defaultStore[filepath.Join(real, "node_modules", ".pnpm")] = true
+	}
+	for _, f := range []string{filepath.Join("node_modules", ".modules.yaml"), ".npmrc", "pnpm-workspace.yaml"} {
+		raw, err := os.ReadFile(filepath.Join(dir, f))
+		if err != nil {
+			continue
+		}
+		for _, ln := range lines(raw) {
+			k, v, ok := strings.Cut(strings.TrimSpace(ln), ":")
+			if f == ".npmrc" {
+				k, v, ok = strings.Cut(strings.TrimSpace(ln), "=")
+			}
+			if !ok {
+				continue
+			}
+			v = strings.Trim(strings.TrimSpace(v), `'"`)
+			switch strings.ReplaceAll(strings.ToLower(strings.TrimSpace(k)), "-", "") {
+			case "virtualstoredir":
+				if !defaultStore[v] {
+					return fmt.Errorf("%w: virtual store is %s (%s), not node_modules/.pnpm", ErrPnpmLayout, v, f)
+				}
+			case "enableglobalvirtualstore":
+				if v == "true" {
+					return fmt.Errorf("%w: the global virtual store is enabled (%s)", ErrPnpmLayout, f)
+				}
+			case "nodelinker":
+				if v != "isolated" {
+					return fmt.Errorf("%w: nodeLinker is %s (%s); only the default isolated layout is supported", ErrPnpmLayout, v, f)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // bindableIntegrity collapses pkgs to one per name@version; a pair recorded

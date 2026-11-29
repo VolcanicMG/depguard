@@ -427,8 +427,10 @@ others leave.
 - `guard install` routes **npm, pnpm, and yarn** through the cooldown proxy
   (manager auto-detected from the lockfile). **Boxed lifecycle-script approval**
   covers npm and pnpm (only what pnpm's own `onlyBuiltDependencies` policy would
-  build); under **yarn** (classic and Berry) scripts stay disabled (`--ignore-scripts`)
-  and guard says so. An entry with no integrity hash (any manager: bundled, git,
+  build, and only in pnpm's default isolated `node_modules/.pnpm` layout — a custom
+  virtual store, the global virtual store or a hoisted/pnp linker runs nothing); under
+  **yarn** (classic and Berry) scripts stay disabled (`--ignore-scripts`) and guard
+  says so. An entry with no integrity hash (any manager: bundled, git,
   `file:`) re-prompts every time and a yes for it is never saved — there's nothing to
   bind it to, and an unbound approval would match any bytes. An unbound decision
   never overwrites a bound one. The project's own root scripts are
