@@ -1,0 +1,16 @@
+{
+  "name": "unused-fixture",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "used-esm": "1.0.0",
+    "used-cjs": "1.0.0",
+    "used-sub": "1.0.0",
+    "@scope/used-scoped": "1.0.0",
+    "unused-lib": "1.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "1.0.0",
+    "eslint-plugin-foo": "1.0.0"
+  }
+}

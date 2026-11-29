@@ -1,0 +1,34 @@
+lockfileVersion: '6.0'
+
+dependencies:
+  app-a:
+    specifier: ^1.0.0
+    version: 1.0.0
+
+devDependencies:
+  '@scope/tool':
+    specifier: ^1.0.0
+    version: 1.0.0
+
+packages:
+
+  /app-a@1.0.0:
+    resolution: {integrity: sha512-AAAA}
+    dependencies:
+      mid: 1.0.0
+    dev: false
+
+  /mid@1.0.0:
+    resolution: {integrity: sha512-MMMM}
+    dependencies:
+      qs: 6.11.0
+    dev: false
+
+  /qs@6.11.0:
+    resolution: {integrity: sha512-QQQQ}
+
+  /@scope/tool@1.0.0:
+    resolution: {integrity: sha512-TTTT}
+    dependencies:
+      qs: 6.11.0
+    dev: true

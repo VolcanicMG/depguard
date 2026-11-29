@@ -13,6 +13,8 @@ export class MockRegistry {
     this.packuments = new Map();
     /** @type {Map<string, Buffer>} URL path → tarball bytes */
     this.tarballs = new Map();
+    /** @type {Map<string, {status: number, body: string}>} name@version → attestations response */
+    this.attestations = new Map();
     this.server = null;
     this.url = '';
   }
@@ -72,9 +74,25 @@ export class MockRegistry {
     doc['dist-tags'].latest = version;
   }
 
+  /**
+   * Serve `<registry>/-/npm/v1/attestations/<name>@<version>`.
+   * @param {string} key - name@version
+   * @param {object|string} body - the response document (a recorded npm response)
+   * @param {number} [status=200] - HTTP status (non-200 exercises DEGRADED)
+   */
+  attest(key, body, status = 200) {
+    this.attestations.set(key, { status, body: typeof body === 'string' ? body : JSON.stringify(body) });
+  }
+
   /** @param {import('http').IncomingMessage} req @param {import('http').ServerResponse} res */
   #handle(req, res) {
     const path = decodeURIComponent(req.url.split('?')[0]);
+    const att = this.attestations.get(path.replace('/-/npm/v1/attestations/', ''));
+    if (path.startsWith('/-/npm/v1/attestations/') && att) {
+      res.writeHead(att.status, { 'content-type': 'application/json' });
+      res.end(att.body);
+      return;
+    }
     if (this.tarballs.has(path)) {
       res.writeHead(200, { 'content-type': 'application/octet-stream' });
       res.end(this.tarballs.get(path));
