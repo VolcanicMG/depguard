@@ -699,6 +699,45 @@ func TestPnpmPolicyIgnoresStaleModulesYAML(t *testing.T) {
 	}
 }
 
+// NEW-2: future-dated, symlinked, or written just before the install start
+// (same second) → not trusted.
+func TestModulesYAMLFreshnessStrict(t *testing.T) {
+	start := time.Now().Add(-10 * time.Second).Truncate(time.Second).Add(500 * time.Millisecond)
+	cases := map[string]func(t *testing.T, mod string){
+		"future mtime": func(t *testing.T, mod string) {
+			f := time.Now().Add(time.Hour)
+			os.Chtimes(mod, f, f)
+		},
+		"same second, before start": func(t *testing.T, mod string) {
+			b := start.Add(-200 * time.Millisecond)
+			os.Chtimes(mod, b, b)
+		},
+		"symlink": func(t *testing.T, mod string) {
+			real := filepath.Join(t.TempDir(), "m.yaml")
+			os.WriteFile(real, []byte("packageManager: pnpm@9.0.0\n"), 0o644)
+			os.Remove(mod)
+			if err := os.Symlink(real, mod); err != nil {
+				t.Skip(err)
+			}
+		},
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := writePolicyDir(t, `{}`, "", "9.15.0")
+			mutate(t, filepath.Join(dir, "node_modules", ".modules.yaml"))
+			if allow, _ := pnpmBuildPolicy(dir, start); allow("a") {
+				t.Error("untrustworthy .modules.yaml was trusted (pnpm 9 → builds all)")
+			}
+		})
+	}
+	dir := writePolicyDir(t, `{}`, "", "9.15.0")
+	ok := start.Add(time.Second)
+	os.Chtimes(filepath.Join(dir, "node_modules", ".modules.yaml"), ok, ok)
+	if allow, _ := pnpmBuildPolicy(dir, start); !allow("a") {
+		t.Error("a .modules.yaml written during the install was not trusted")
+	}
+}
+
 // NEW-1: pnpm-workspace.yaml is read through an ALLOWLIST grammar. Valid but
 // unusual YAML that could hide a build key must never let esbuild build (pnpm 9
 // ran, so a missed never-list or a misread only-list would allow it).

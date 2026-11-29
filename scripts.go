@@ -533,11 +533,14 @@ func pnpmBuildPolicy(dir string, installStart time.Time) (allow func(name string
 
 // modulesYAMLPackageManager is the "packageManager: pnpm@x" line pnpm records
 // in node_modules/.modules.yaml — the pnpm that actually installed the tree.
-// A file not rewritten by THIS install (mtime before installStart, compared at
-// 1 s resolution) could be a planted or stale one: "" (read as pnpm ≥10).
+// Only a regular file (Lstat: never a symlink) written by THIS install is
+// trusted — installStart <= mtime <= now+2s, untruncated; a stale, planted or
+// future-dated one reads as "" (pnpm ≥10). A coarse-mtime filesystem can make
+// a genuine file look early: that only ever narrows.
 func modulesYAMLPackageManager(dir string, installStart time.Time) string {
 	path := filepath.Join(dir, "node_modules", ".modules.yaml")
-	if fi, err := os.Stat(path); err != nil || fi.ModTime().Before(installStart.Truncate(time.Second)) {
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() || fi.ModTime().Before(installStart) || fi.ModTime().After(time.Now().Add(2*time.Second)) {
 		return ""
 	}
 	raw, err := os.ReadFile(path)
