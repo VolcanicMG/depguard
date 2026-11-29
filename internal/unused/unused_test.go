@@ -1,10 +1,12 @@
 package unused
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func write(t *testing.T, dir, rel, body string) {
@@ -270,5 +272,85 @@ func TestInstalledBinsContained(t *testing.T) {
 	}
 	if !unusedNames(analyze(t, dir))["evil"] {
 		t.Error("bin read through a symlink escaping the project")
+	}
+}
+
+func timed(t *testing.T, limit time.Duration, fn func()) {
+	t.Helper()
+	start := time.Now()
+	fn()
+	if d := time.Since(start); d > limit {
+		t.Errorf("took %v, limit %v", d, limit)
+	}
+}
+
+// Review #1: a script with ~430 KB of tokens must not keep a string per token,
+// and every kept evidence string is bounded.
+func TestHugeScriptBoundedEvidence(t *testing.T) {
+	dir := t.TempDir()
+	var sb strings.Builder
+	for i := 0; sb.Len() < 429<<10; i++ {
+		fmt.Fprintf(&sb, "tok%d ", i)
+	}
+	long := strings.Repeat("s", 5000)
+	write(t, dir, "package.json", fmt.Sprintf(`{"dependencies":{"d":"1"},"scripts":{"a":%q,%q:"d run"}}`, sb.String(), long))
+	var r *Report
+	timed(t, 2*time.Second, func() { r = analyze(t, dir) })
+	for _, u := range r.Used {
+		if len(u.Evidence) > maxEvidence {
+			t.Errorf("evidence %d bytes", len(u.Evidence))
+		}
+	}
+	if len(r.Used) != 1 {
+		t.Errorf("used = %v", r.Used)
+	}
+}
+
+// Review #2: binIndex is built once per Analyze (one lookup per dep), not per
+// nested package.json.
+func TestBinIndexOncePerAnalyze(t *testing.T) {
+	dir := t.TempDir()
+	var deps strings.Builder
+	for i := 0; i < 30000; i++ {
+		if i > 0 {
+			deps.WriteString(",")
+		}
+		fmt.Fprintf(&deps, `"d%d":"1"`, i)
+	}
+	write(t, dir, "package.json", `{"dependencies":{`+deps.String()+`}}`)
+	for i := 0; i < 500; i++ {
+		write(t, dir, fmt.Sprintf("packages/p%d/package.json", i), `{"scripts":{"b":"d1 build"}}`)
+	}
+	a := &analyzer{}
+	timed(t, 2*time.Second, func() {
+		var err error
+		a, err = analyzeWith(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	if a.binReads != 30000 {
+		t.Errorf("bin lookups = %d, want 30000", a.binReads)
+	}
+}
+
+// Review #3: many --coverage tokens stay linear.
+func TestCoverageTokensLinear(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "package.json", `{"devDependencies":{"vitest":"1"},"scripts":{"c":"vitest `+strings.Repeat("--coverage ", 90000)+`"}}`)
+	timed(t, time.Second, func() { analyze(t, dir) })
+}
+
+// Review #7: a wide tree of empty dirs trips the entry cap.
+func TestEntryCapTruncates(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "package.json", `{"dependencies":{"a":"1"}}`)
+	for i := 0; i < 50; i++ {
+		os.MkdirAll(filepath.Join(dir, "w", fmt.Sprint(i)), 0o755)
+	}
+	defer func(n int) { maxEntries = n }(maxEntries)
+	maxEntries = 20
+	if r := analyze(t, dir); !r.Skipped.Truncated {
+		t.Errorf("entry cap not hit: %+v", r.Skipped)
 	}
 }

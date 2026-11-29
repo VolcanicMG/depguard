@@ -21,10 +21,14 @@ import (
 
 // Caps on the walk; vars so tests can trip them cheaply.
 var (
-	maxFileBytes  int64 = 1 << 20  // a bigger file is skipped and counted
-	maxFiles            = 20000    // files read before the walk stops
-	maxTotalBytes int64 = 64 << 20 // bytes read before the walk stops
-	maxDepth            = 64
+	maxFileBytes     int64 = 1 << 20  // a bigger file is skipped and counted
+	maxFiles               = 20000    // files read before the walk stops
+	maxTotalBytes    int64 = 64 << 20 // bytes read before the walk stops
+	maxDepth               = 64
+	maxEntries             = 200000    // dir entries listed (files + dirs) before the walk stops
+	maxManifestBytes int64 = 256 << 10 // node_modules/<dep>/package.json read for bins
+	maxEvidence            = 200
+	maxEvidenceToken       = 64
 )
 
 // skipDirs are never descended into: installed code, VCS data, build output.
@@ -85,16 +89,27 @@ type analyzer struct {
 	root, rootReal string
 	declared       map[string]string // name -> kind
 	used           map[string]string // declared name -> evidence
-	seen           map[string]string // any package name referenced -> evidence
+	seen           map[string]bool   // any package name referenced (declared or not)
 	builtinUsed    string            // evidence a node builtin was imported (for @types/node)
+	bins           map[string]string // bin name -> declared dep, built once
 	rep            *Report
 	bytes          int64
+	entries        int
+	binReads       int // test hook: node_modules manifest lookups
 }
 
 // Analyze reports the declared dependencies of the package.json in dir that
 // nothing in dir uses. It reads only inside dir and never touches the network.
 func Analyze(dir string) (*Report, error) {
-	a := &analyzer{root: dir, declared: map[string]string{}, used: map[string]string{}, seen: map[string]string{}, rep: &Report{}}
+	a, err := analyzeWith(dir)
+	if err != nil {
+		return nil, err
+	}
+	return a.rep, nil
+}
+
+func analyzeWith(dir string) (*analyzer, error) {
+	a := &analyzer{root: dir, declared: map[string]string{}, used: map[string]string{}, seen: map[string]bool{}, rep: &Report{}}
 	if r, err := filepath.EvalSymlinks(dir); err == nil {
 		a.rootReal = r
 	} else {
@@ -118,6 +133,7 @@ func Analyze(dir string) (*Report, error) {
 		}
 	}
 	a.rep.Declared = len(a.declared)
+	a.bins = a.binIndex()
 	a.manifestUses("package.json", raw, m.Scripts)
 	a.walk(dir, "", 0)
 	a.typesUses()
@@ -134,7 +150,7 @@ func Analyze(dir string) (*Report, error) {
 	if a.rep.Unused == nil {
 		a.rep.Unused = []Finding{}
 	}
-	return a.rep, nil
+	return a, nil
 }
 
 func (a *analyzer) reason(name string) string {
@@ -170,19 +186,8 @@ func (a *analyzer) read(path string) ([]byte, error) {
 		a.rep.Skipped.Truncated = true
 		return nil, nil
 	}
-	f, err := os.Open(path)
+	b, err := readRegular(path, fi, maxFileBytes)
 	if err != nil {
-		a.rep.Skipped.Unreadable++
-		return nil, nil
-	}
-	defer f.Close()
-	// Re-check after open: the path must still be the regular file we vetted.
-	if fi2, err := f.Stat(); err != nil || !os.SameFile(fi, fi2) || !fi2.Mode().IsRegular() {
-		a.rep.Skipped.Unreadable++
-		return nil, nil
-	}
-	b, err := io.ReadAll(io.LimitReader(f, maxFileBytes+1))
-	if err != nil || int64(len(b)) > maxFileBytes {
 		a.rep.Skipped.Unreadable++
 		return nil, nil
 	}
@@ -191,16 +196,57 @@ func (a *analyzer) read(path string) ([]byte, error) {
 	return b, nil
 }
 
+// readRegular opens path without following a symlink or blocking on a FIFO,
+// and reads it only if it is still a regular file (the one lstat'ed as fi, when
+// given) of at most limit bytes. Closes the lstat→open swap race.
+func readRegular(path string, fi os.FileInfo, limit int64) ([]byte, error) {
+	f, err := openNoFollow(path, false)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fi2, err := f.Stat()
+	if err != nil || !fi2.Mode().IsRegular() || (fi != nil && !os.SameFile(fi, fi2)) || fi2.Size() > limit {
+		return nil, errors.New("not the regular file that was checked")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || int64(len(b)) > limit {
+		return nil, errors.New("read failed or over limit")
+	}
+	return b, nil
+}
+
+// listDir lists a directory (no-follow), batched, charging every entry to the
+// maxEntries budget so a huge or wide tree ends the walk instead of the host.
+func (a *analyzer) listDir(dir string) []os.DirEntry {
+	f, err := openNoFollow(dir, true)
+	if err != nil {
+		a.rep.Skipped.Unreadable++
+		return nil
+	}
+	defer f.Close()
+	var ents []os.DirEntry
+	for {
+		batch, err := f.ReadDir(256)
+		a.entries += len(batch)
+		if a.entries > maxEntries {
+			a.rep.Skipped.Truncated = true
+			return nil
+		}
+		ents = append(ents, batch...)
+		if err != nil || len(batch) == 0 {
+			break
+		}
+	}
+	sort.Slice(ents, func(i, j int) bool { return ents[i].Name() < ents[j].Name() })
+	return ents
+}
+
 func (a *analyzer) walk(dir, rel string, depth int) {
 	if depth > maxDepth || a.rep.Skipped.Truncated {
 		return
 	}
-	ents, err := os.ReadDir(dir)
-	if err != nil {
-		a.rep.Skipped.Unreadable++
-		return
-	}
-	for _, e := range ents {
+	for _, e := range a.listDir(dir) {
 		if a.rep.Skipped.Truncated {
 			return
 		}
@@ -249,7 +295,7 @@ func (a *analyzer) walk(dir, rel string, depth int) {
 				if im.typeOnly {
 					how = "type-only import"
 				}
-				a.markSpec(im.spec, how+" in "+relPath)
+				a.markSpec(im.spec, func() string { return how + " in " + relPath })
 			}
 		}
 		if cfg != "" {
@@ -311,42 +357,51 @@ func pkgName(spec string) string {
 }
 
 // markSpec records a module specifier seen in code.
-func (a *analyzer) markSpec(spec, evidence string) {
-	if strings.HasPrefix(spec, "node:") {
-		if a.builtinUsed == "" {
-			a.builtinUsed = "node builtin " + evidence
-		}
-		return
-	}
+func (a *analyzer) markSpec(spec string, evidence func() string) {
 	name := pkgName(spec)
-	if name == "" {
-		return
-	}
-	if builtins[name] && a.declared[name] == "" {
+	if strings.HasPrefix(spec, "node:") || (builtins[name] && a.declared[name] == "") {
 		if a.builtinUsed == "" {
-			a.builtinUsed = "node builtin " + evidence
+			a.builtinUsed = clip("node builtin " + evidence())
 		}
 		return
 	}
-	a.mark(name, evidence)
+	if name != "" {
+		a.mark(name, evidence)
+	}
 }
 
-func (a *analyzer) mark(name, evidence string) {
-	if _, seen := a.seen[name]; !seen {
-		a.seen[name] = evidence
+// mark records a use of name. Evidence is built lazily and only for the first
+// use of a declared dep, so hostile input can't make us keep a string per token.
+func (a *analyzer) mark(name string, evidence func() string) {
+	if len(a.seen) < maxEntries || a.seen[name] {
+		a.seen[name] = true
 	}
 	if _, ok := a.declared[name]; !ok {
 		return
 	}
-	if _, seen := a.used[name]; !seen {
-		a.used[name] = evidence
+	if _, done := a.used[name]; !done {
+		a.used[name] = clip(evidence())
 	}
+}
+
+// clip bounds a string kept in the report (evidence, tokens from the repo).
+func clip(s string) string {
+	if len(s) > maxEvidence {
+		return s[:maxEvidence-3] + "..."
+	}
+	return s
+}
+
+func clipToken(s string) string {
+	if len(s) > maxEvidenceToken {
+		return s[:maxEvidenceToken-3] + "..."
+	}
+	return s
 }
 
 // manifestUses handles a package.json: bins/packages its scripts run, and the
 // tool configs that can live inside it (eslintConfig, babel, prettier, …).
 func (a *analyzer) manifestUses(relPath string, raw []byte, scripts map[string]string) {
-	bins := a.binIndex()
 	names := make([]string, 0, len(scripts))
 	for k := range scripts {
 		names = append(names, k)
@@ -354,14 +409,20 @@ func (a *analyzer) manifestUses(relPath string, raw []byte, scripts map[string]s
 	sort.Strings(names)
 	for _, s := range names {
 		toks := scriptTokens(scripts[s])
+		hasVitest := false
 		for _, tok := range toks {
-			ev := fmt.Sprintf("script %q in %s runs %s", s, relPath, tok)
+			hasVitest = hasVitest || tok == "vitest"
+		}
+		for _, tok := range toks {
+			ev := func() string {
+				return fmt.Sprintf("script %q in %s runs %s", clipToken(s), clipToken(relPath), clipToken(tok))
+			}
 			// vitest --coverage loads its provider package implicitly.
-			if tok == "--coverage" && strings.Contains(" "+strings.Join(toks, " ")+" ", " vitest ") {
+			if tok == "--coverage" && hasVitest {
 				a.mark("@vitest/coverage-v8", ev)
 				a.mark("@vitest/coverage-istanbul", ev)
 			}
-			if dep, ok := bins[tok]; ok {
+			if dep, ok := a.bins[tok]; ok {
 				a.mark(dep, ev)
 			}
 			if n := pkgName(tok); n != "" {
@@ -413,6 +474,7 @@ func (a *analyzer) binIndex() map[string]string {
 }
 
 func (a *analyzer) installedBins(name string) []string {
+	a.binReads++
 	if !nameRe.MatchString(name) {
 		return nil
 	}
@@ -420,14 +482,15 @@ func (a *analyzer) installedBins(name string) []string {
 	if err != nil || !strings.HasPrefix(p, a.rootReal+string(filepath.Separator)) {
 		return nil
 	}
-	fi, err := os.Lstat(p)
-	if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxFileBytes {
+	if a.bytes+maxManifestBytes > maxTotalBytes {
+		a.rep.Skipped.Truncated = true
 		return nil
 	}
-	raw, err := os.ReadFile(p)
+	raw, err := readRegular(p, nil, maxManifestBytes)
 	if err != nil {
 		return nil
 	}
+	a.bytes += int64(len(raw))
 	var m struct {
 		Bin json.RawMessage `json:"bin"`
 	}
@@ -479,7 +542,7 @@ func (a *analyzer) configUses(kind, relPath string, b []byte) {
 		if base == "" {
 			continue
 		}
-		ev := fmt.Sprintf("named in %s (%s config)", relPath, kind)
+		ev := func() string { return fmt.Sprintf("named in %s (%s config)", relPath, kind) }
 		for _, c := range configCandidates(kind, base) {
 			a.mark(c, ev)
 		}
@@ -540,8 +603,12 @@ func (a *analyzer) typesUses() {
 		if i := strings.Index(base, "__"); i > 0 {
 			base = "@" + base[:i] + "/" + base[i+2:]
 		}
-		if ev, ok := a.seen[base]; ok {
-			a.used[name] = "types for " + base + " (" + ev + ")"
+		if a.seen[base] {
+			ev := a.used[base]
+			if ev == "" {
+				ev = "referenced"
+			}
+			a.used[name] = clip("types for " + base + " (" + ev + ")")
 		}
 	}
 }
